@@ -303,6 +303,73 @@ func HeadSHAFromComment(body string) string {
 	return ""
 }
 
+// PullReview is one GitHub pull request review.
+type PullReview struct {
+	ID       int64  `json:"id"`
+	Body     string `json:"body"`
+	State    string `json:"state"`
+	CommitID string `json:"commit_id"`
+}
+
+// ListPRReviews returns every review on a pull request.
+func (c *GitHubClient) ListPRReviews(ctx context.Context, repo string, pr int) ([]PullReview, error) {
+	return getAll[PullReview](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, pr), "list reviews")
+}
+
+// SubmitPRApproval posts an APPROVE review for commit_id headSHA.
+func (c *GitHubClient) SubmitPRApproval(ctx context.Context, repo string, pr int, headSHA, body string) error {
+	payload := map[string]string{
+		"commit_id": headSHA,
+		"event":     "APPROVE",
+		"body":      body,
+	}
+	_, _, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr), "", payload, "submit approval")
+	return err
+}
+
+// DismissPRReview dismisses a pull request review. GitHub requires a message.
+func (c *GitHubClient) DismissPRReview(ctx context.Context, repo string, pr int, reviewID int64, message string) error {
+	payload := map[string]string{"message": message}
+	_, _, err := c.do(ctx, http.MethodPut, fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d/dismissals", repo, pr, reviewID), "", payload, "dismiss review")
+	return err
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// formatApprovalBody is the APPROVE review body, including the per-label
+// marker so later runs can find AgentFlow's own approvals.
+func formatApprovalBody(result ReviewResult) string {
+	var b strings.Builder
+	b.WriteString(ApprovalMarkerFor(result.LabelKey) + "\n")
+	if result.HeadSHA != "" {
+		fmt.Fprintf(&b, "<!-- agentflow-head: %s -->\n", result.HeadSHA)
+	}
+	if result.Model != "" {
+		fmt.Fprintf(&b, "<!-- agentflow-model: %s -->\n", result.Model)
+	}
+	short := shortSHA(result.HeadSHA)
+	switch {
+	case result.Model != "" && result.Label != "":
+		fmt.Fprintf(&b, "AgentFlow approved commit `%s` (`%s`, label `%s`).", short, result.Model, result.Label)
+	case result.Model != "":
+		fmt.Fprintf(&b, "AgentFlow approved commit `%s` (`%s`).", short, result.Model)
+	case short != "":
+		fmt.Fprintf(&b, "AgentFlow approved commit `%s`.", short)
+	default:
+		b.WriteString("AgentFlow approved this pull request.")
+	}
+	return b.String()
+}
+
+func isAgentFlowApproval(review PullReview, labelKey string) bool {
+	return strings.EqualFold(review.State, "APPROVED") && strings.Contains(review.Body, ApprovalMarkerFor(labelKey))
+}
+
 func formatComment(result ReviewResult) string {
 	var b strings.Builder
 	b.WriteString(MarkerFor(result.LabelKey) + "\n")
@@ -321,11 +388,7 @@ func formatComment(result ReviewResult) string {
 		b.WriteString("## Agent code review\n\n")
 	}
 	if result.HeadSHA != "" {
-		short := result.HeadSHA
-		if len(short) > 12 {
-			short = short[:12]
-		}
-		fmt.Fprintf(&b, "Reviewed commit `%s`.\n\n", short)
+		fmt.Fprintf(&b, "Reviewed commit `%s`.\n\n", shortSHA(result.HeadSHA))
 	}
 	b.WriteString(result.Summary)
 	b.WriteString("\n")

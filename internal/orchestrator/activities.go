@@ -150,13 +150,14 @@ type reviewerInput struct {
 // CLI in production, the bundled mock here) and parses its JSON verdict.
 func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) (ReviewResult, error) {
 	result := ReviewResult{
-		Repo:     request.Repo,
-		PRNumber: request.PRNumber,
-		HeadSHA:  request.HeadSHA,
-		Findings: []ReviewFinding{},
-		LabelKey: request.LabelKey,
-		Label:    request.Label,
-		Model:    request.Model,
+		Repo:           request.Repo,
+		PRNumber:       request.PRNumber,
+		HeadSHA:        request.HeadSHA,
+		Findings:       []ReviewFinding{},
+		LabelKey:       request.LabelKey,
+		Label:          request.Label,
+		Model:          request.Model,
+		ApproveOnClean: request.ApproveOnClean,
 	}
 
 	if len(request.Diff) > a.Review.MaxDiffBytes {
@@ -287,6 +288,52 @@ func (a *Activities) postToGitHub(ctx context.Context, result ReviewResult) erro
 		action = "created"
 	}
 	log.Printf("[orchestrator] review comment %s: %s#%d [%s %s] %s", action, result.Repo, result.PRNumber, result.LabelKey, result.Model, url)
+	if !result.ApproveOnClean {
+		return nil
+	}
+	if err := a.syncGitHubApproval(ctx, gh, result); err != nil {
+		return asTemporalError(err)
+	}
+	return nil
+}
+
+// syncGitHubApproval submits or dismisses AgentFlow's APPROVE review for
+// this label. Human reviews and other labels' approvals are left alone.
+func (a *Activities) syncGitHubApproval(ctx context.Context, gh *GitHubClient, result ReviewResult) error {
+	reviews, err := gh.ListPRReviews(ctx, result.Repo, result.PRNumber)
+	if err != nil {
+		return err
+	}
+	if result.CleanForApproval() {
+		if result.HeadSHA == "" {
+			return nil
+		}
+		for _, review := range reviews {
+			if isAgentFlowApproval(review, result.LabelKey) && strings.EqualFold(review.CommitID, result.HeadSHA) {
+				log.Printf("[orchestrator] approval already present: %s#%d [%s] %s", result.Repo, result.PRNumber, result.LabelKey, shortSHA(result.HeadSHA))
+				return nil
+			}
+		}
+		if err := gh.SubmitPRApproval(ctx, result.Repo, result.PRNumber, result.HeadSHA, formatApprovalBody(result)); err != nil {
+			return err
+		}
+		log.Printf("[orchestrator] approved %s#%d [%s %s] %s", result.Repo, result.PRNumber, result.LabelKey, result.Model, shortSHA(result.HeadSHA))
+		return nil
+	}
+	reason := "has warnings/errors"
+	if result.Skipped != "" {
+		reason = "was skipped"
+	}
+	message := fmt.Sprintf("AgentFlow review of commit `%s` %s.", shortSHA(result.HeadSHA), reason)
+	for _, review := range reviews {
+		if !isAgentFlowApproval(review, result.LabelKey) {
+			continue
+		}
+		if err := gh.DismissPRReview(ctx, result.Repo, result.PRNumber, review.ID, message); err != nil {
+			return err
+		}
+		log.Printf("[orchestrator] dismissed approval %d on %s#%d [%s]: %s", review.ID, result.Repo, result.PRNumber, result.LabelKey, message)
+	}
 	return nil
 }
 

@@ -315,14 +315,15 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 	started := []string{}
 	for _, t := range targets {
 		request := ReviewRequest{
-			Repo:     t.Repo,
-			PRNumber: t.PRNumber,
-			Title:    t.Title,
-			HeadSHA:  t.HeadSHA,
-			DiffURL:  fmt.Sprintf("%s/repos/%s/pulls/%d", a.apiBase(), t.Repo, t.PRNumber),
-			LabelKey: t.LabelKey,
-			Label:    t.Label,
-			Model:    t.Model,
+			Repo:           t.Repo,
+			PRNumber:       t.PRNumber,
+			Title:          t.Title,
+			HeadSHA:        t.HeadSHA,
+			DiffURL:        fmt.Sprintf("%s/repos/%s/pulls/%d", a.apiBase(), t.Repo, t.PRNumber),
+			LabelKey:       t.LabelKey,
+			Label:          t.Label,
+			Model:          t.Model,
+			ApproveOnClean: a.Review.EffectiveApproveOnClean(t.LabelKey),
 		}
 		if err := StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), request); err != nil {
 			return started, err

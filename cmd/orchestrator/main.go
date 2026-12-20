@@ -84,7 +84,8 @@ func main() {
 		}
 	}
 	for _, rule := range cfg.Review.Labels {
-		log.Printf("[orchestrator] review label %q -> key=%s model=%s", rule.Label, rule.Key, rule.Model)
+		log.Printf("[orchestrator] review label %q -> key=%s model=%s approveOnClean=%v",
+			rule.Label, rule.Key, rule.Model, rule.EffectiveApproveOnClean(cfg.Review.ApproveOnClean))
 	}
 
 	if cfg.Poller.Enabled {

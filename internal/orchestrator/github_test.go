@@ -16,19 +16,24 @@ import (
 	"go.temporal.io/sdk/temporal"
 )
 
-// fakeGitHub is an in-memory issue-comments API.
+// fakeGitHub is an in-memory issue-comments and pull-request reviews API.
 type fakeGitHub struct {
-	mu       sync.Mutex
-	comments []issueComment
-	nextID   int64
-	posts    int
-	patches  int
-	failWith int
-	srv      *httptest.Server
+	mu            sync.Mutex
+	comments      []issueComment
+	reviews       []PullReview
+	nextID        int64
+	posts         int
+	patches       int
+	approvalPosts int
+	dismissals    int
+	lastApproval  map[string]string
+	lastDismiss   map[string]string
+	failWith      int
+	srv           *httptest.Server
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
-	f := &fakeGitHub{nextID: 100}
+	f := &fakeGitHub{nextID: 100, reviews: []PullReview{}}
 	// Pad with unrelated comments so the marker comment lands on page 2.
 	for i := 0; i < 3; i++ {
 		f.comments = append(f.comments, issueComment{ID: int64(i + 1), Body: "human comment"})
@@ -81,6 +86,33 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 				f.comments[i].Body = body["body"]
 				f.comments[i].HTMLURL = fmt.Sprintf("https://github.com/o/r/pull/8#issuecomment-%d", f.comments[i].ID)
 				_ = json.NewEncoder(w).Encode(f.comments[i])
+				return
+			}
+		}
+		w.WriteHeader(404)
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/8/reviews":
+		_ = json.NewEncoder(w).Encode(f.reviews)
+	case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/8/reviews":
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.approvalPosts++
+		f.lastApproval = body
+		f.nextID++
+		rev := PullReview{ID: f.nextID, Body: body["body"], State: "APPROVED", CommitID: body["commit_id"]}
+		f.reviews = append(f.reviews, rev)
+		w.WriteHeader(200)
+		_ = json.NewEncoder(w).Encode(rev)
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/8/reviews/") && strings.HasSuffix(r.URL.Path, "/dismissals"):
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.dismissals++
+		f.lastDismiss = body
+		var id int64
+		_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/8/reviews/%d/dismissals", &id)
+		for i := range f.reviews {
+			if f.reviews[i].ID == id {
+				f.reviews[i].State = "DISMISSED"
+				_ = json.NewEncoder(w).Encode(f.reviews[i])
 				return
 			}
 		}
@@ -196,4 +228,43 @@ func TestConditionalGetUsesETag(t *testing.T) {
 		require.Equal(t, "abc", pulls[0].Head.SHA)
 	}
 	require.Equal(t, 1, conditional)
+}
+
+func TestListSubmitAndDismissPRReviews(t *testing.T) {
+	f := newFakeGitHub(t)
+	gh := NewGitHubClient(f.srv.URL, "tok")
+	ctx := context.Background()
+
+	reviews, err := gh.ListPRReviews(ctx, "o/r", 8)
+	require.NoError(t, err)
+	require.Empty(t, reviews)
+
+	body := ApprovalMarker + "\nAgentFlow approved commit `abc`."
+	require.NoError(t, gh.SubmitPRApproval(ctx, "o/r", 8, "abc1234deadbeef", body))
+	require.Equal(t, 1, f.approvalPosts)
+	require.Equal(t, "abc1234deadbeef", f.lastApproval["commit_id"])
+	require.Equal(t, "APPROVE", f.lastApproval["event"])
+	require.Equal(t, body, f.lastApproval["body"])
+
+	reviews, err = gh.ListPRReviews(ctx, "o/r", 8)
+	require.NoError(t, err)
+	require.Len(t, reviews, 1)
+	require.Equal(t, "APPROVED", reviews[0].State)
+	require.Equal(t, "abc1234deadbeef", reviews[0].CommitID)
+	require.Contains(t, reviews[0].Body, ApprovalMarker)
+
+	require.NoError(t, gh.DismissPRReview(ctx, "o/r", 8, reviews[0].ID, "commit `abc1234deadb` has warnings/errors."))
+	require.Equal(t, 1, f.dismissals)
+	require.Contains(t, f.lastDismiss["message"], "warnings/errors")
+
+	reviews, err = gh.ListPRReviews(ctx, "o/r", 8)
+	require.NoError(t, err)
+	require.Equal(t, "DISMISSED", reviews[0].State)
+}
+
+func TestApprovalMarkersDoNotCollide(t *testing.T) {
+	require.Equal(t, ApprovalMarker, ApprovalMarkerFor("default"))
+	require.Equal(t, ApprovalMarker, ApprovalMarkerFor(""))
+	require.Equal(t, "<!-- agentflow-approval:claude -->", ApprovalMarkerFor("claude"))
+	require.NotContains(t, ApprovalMarkerFor("claude"), ApprovalMarker)
 }
