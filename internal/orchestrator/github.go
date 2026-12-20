@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -58,6 +58,7 @@ func asTemporalError(err error) error {
 type GitHubClient struct {
 	APIBase string
 	Token   string
+	Tokens  TokenProvider
 	HTTP    *http.Client
 
 	mu    sync.Mutex
@@ -79,12 +80,21 @@ func NewGitHubClient(apiBase, token string) *GitHubClient {
 	return &GitHubClient{APIBase: strings.TrimRight(apiBase, "/"), Token: token, HTTP: http.DefaultClient, etags: map[string]cachedResponse{}, RateRemaining: -1}
 }
 
-func githubTokenFromEnv() (string, error) {
-	token := os.Getenv("GITHUB_TOKEN")
-	if token == "" {
-		return "", temporal.NewNonRetryableApplicationError("the github sink/poller requires the GITHUB_TOKEN environment variable", "MissingGitHubToken", nil)
+func NewGitHubClientWithProvider(apiBase string, tokens TokenProvider) *GitHubClient {
+	c := NewGitHubClient(apiBase, "")
+	c.Tokens = tokens
+	return c
+}
+
+func (c *GitHubClient) AppAuth() bool {
+	return c.Tokens != nil && c.Tokens.AppAuth()
+}
+
+func (c *GitHubClient) bearerToken(ctx context.Context) (string, error) {
+	if c.Tokens != nil {
+		return c.Tokens.Token(ctx)
 	}
-	return token, nil
+	return c.Token, nil
 }
 
 func (c *GitHubClient) url(path string) string {
@@ -97,6 +107,19 @@ func (c *GitHubClient) url(path string) string {
 // do sends a request; GETs use conditional requests (304s don't count
 // against the rate limit). Returns body and the Link header.
 func (c *GitHubClient) do(ctx context.Context, method, path, accept string, payload any, op string) ([]byte, string, error) {
+	data, link, err := c.doOnce(ctx, method, path, accept, payload, op)
+	if err == nil {
+		return data, link, nil
+	}
+	var ghErr *GitHubError
+	if c.Tokens != nil && errors.As(err, &ghErr) && ghErr.Status == http.StatusUnauthorized {
+		c.Tokens.Invalidate()
+		return c.doOnce(ctx, method, path, accept, payload, op)
+	}
+	return nil, "", err
+}
+
+func (c *GitHubClient) doOnce(ctx context.Context, method, path, accept string, payload any, op string) ([]byte, string, error) {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -110,7 +133,11 @@ func (c *GitHubClient) do(ctx context.Context, method, path, accept string, payl
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	token, err := c.bearerToken(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	if accept == "" {
 		accept = "application/vnd.github+json"
 	}
@@ -182,6 +209,40 @@ func getAll[T any](ctx context.Context, c *GitHubClient, path, op string) ([]T, 
 			return nil, fmt.Errorf("github %s: decoding page: %w", op, err)
 		}
 		all = append(all, items...)
+		next = ""
+		if m := nextLinkRe.FindStringSubmatch(link); m != nil {
+			next = m[1]
+		}
+	}
+	return all, nil
+}
+
+type installationReposPage struct {
+	Repositories []ghRepo `json:"repositories"`
+}
+
+// listVisibleRepos lists repositories for the current credentials.
+// GitHub App installation tokens use /installation/repositories; PATs use /user/repos.
+func listVisibleRepos(ctx context.Context, c *GitHubClient) ([]ghRepo, error) {
+	if c.AppAuth() {
+		return getInstallationRepos(ctx, c)
+	}
+	return getAll[ghRepo](ctx, c, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=full_name", "list repos")
+}
+
+func getInstallationRepos(ctx context.Context, c *GitHubClient) ([]ghRepo, error) {
+	var all []ghRepo
+	next := "/installation/repositories?per_page=100"
+	for page := 0; next != "" && page < 50; page++ {
+		data, link, err := c.do(ctx, http.MethodGet, next, "", nil, "list installation repos")
+		if err != nil {
+			return nil, err
+		}
+		var pageBody installationReposPage
+		if err := json.Unmarshal(data, &pageBody); err != nil {
+			return nil, fmt.Errorf("github list installation repos: decoding page: %w", err)
+		}
+		all = append(all, pageBody.Repositories...)
 		next = ""
 		if m := nextLinkRe.FindStringSubmatch(link); m != nil {
 			next = m[1]

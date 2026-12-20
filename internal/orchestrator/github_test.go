@@ -90,7 +90,17 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func clearGitHubAppEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GITHUB_APP_ID", "")
+	t.Setenv("GITHUB_APP_INSTALLATION_ID", "")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", "")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY_PATH", "")
+}
+
 func githubActivities(t *testing.T, f *fakeGitHub) *Activities {
+	t.Helper()
+	clearGitHubAppEnv(t)
 	t.Setenv("GITHUB_TOKEN", "tok")
 	return &Activities{Review: ReviewConfig{Sink: SinkConfig{Type: "github", APIBase: f.srv.URL}}}
 }

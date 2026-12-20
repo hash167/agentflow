@@ -3,7 +3,7 @@
 A self-hosted **remote agent platform for code review**, written in **Go**, with two components:
 
 1. **The agent gateway** (`cmd/gateway`) — the tool/data plane: a lightweight stand-in for AWS AgentCore Gateway. One authenticated MCP endpoint aggregating your upstream MCP servers with per-key tool policies and audit logging.
-2. **The orchestrator** (`cmd/orchestrator`) — the control plane: a [Temporal](https://temporal.io) workflow that turns PR webhooks into agent review runs with retries, heartbeats, budget guards, re-review on new pushes, and queryable status.
+2. **The orchestrator** (`cmd/orchestrator`) — the control plane: a [Temporal](https://temporal.io) workflow that turns polled PRs into agent review runs with retries, heartbeats, budget guards, re-review on new pushes, and queryable status.
 
 ## The gateway (tool/data plane)
 
@@ -93,7 +93,7 @@ Everything is in `gateway.config.json` (or pass a path: `go run ./cmd/gateway ./
 cmd/gateway/              gateway entrypoint: load config, connect upstreams, listen
 cmd/demo-upstream/        bundled demo MCP server (echo, current_time, sha256, generate_uuid)
 cmd/smoke/                gateway end-to-end smoke test (auth, policy, round-trip)
-cmd/orchestrator/         control plane: Temporal worker + PR webhook receiver
+cmd/orchestrator/         control plane: Temporal worker + PR poller
 cmd/mock-reviewer/        deterministic stand-in review agent (no API key needed)
 internal/gateway/         HTTP handler, auth, and the per-principal MCP server
 internal/upstream/        upstream MCP client manager (stdio + streamable HTTP)
@@ -107,35 +107,33 @@ Built on the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sd
 
 ## The orchestrator (control plane)
 
-The orchestrator runs two things in one binary: a Temporal **worker** hosting `CodeReviewWorkflow`, and a **webhook receiver** that starts (or signals) one workflow per PR.
+The orchestrator runs a Temporal **worker** hosting `CodeReviewWorkflow` and `PRPollerWorkflow`, plus an internal HTTP server for health and review status.
 
 ```bash
 temporal server start-dev          # or your self-hosted Temporal cluster
-go run ./cmd/orchestrator          # webhook on http://127.0.0.1:4819
+go run ./cmd/orchestrator          # status server on http://127.0.0.1:4819
 ```
 
-Trigger a review (the request carries the diff inline, or a `diffUrl` the workflow fetches):
+Query a review:
 
 ```bash
-curl -X POST http://127.0.0.1:4819/hooks/pr -H 'Content-Type: application/json' \
-  -d '{"repo":"alice/widgets","prNumber":42,"headSha":"abc1234","labels":["agentic-review-default"],"diff":"..."}'
-
 curl 'http://127.0.0.1:4819/reviews?repo=alice/widgets&pr=42&label=default'   # status + last result (label key)
+curl http://127.0.0.1:4819/healthz
 ```
 
 How it behaves:
 
-- **One workflow per PR** (`review:<repo>#<n>`): webhook retries and new pushes are delivered as signals to the same execution via signal-with-start, so reviews never duplicate; a push that lands mid-review triggers a fresh review of the newest head.
-- **Activities are retried** (4 attempts, exponential backoff), **heartbeat** while the agent runs, and respect a **diff budget** (`review.maxDiffBytes`, default 300 KB) so a webhook storm or giant vendored diff can't drain your usage pool.
+- **One workflow per (PR, label)** (`review:<repo>#<n>:<key>`): poller retries and new pushes are delivered as signals to the same execution via signal-with-start, so reviews never duplicate; a push that lands mid-review triggers a fresh review of the newest head.
+- **Activities are retried** (4 attempts, exponential backoff), **heartbeat** while the agent runs, and respect a **diff budget** (`review.maxDiffBytes`, default 300 KB) so a giant vendored diff can't drain your usage pool.
 - **Timeouts**: `review.reviewerTimeout` (default `12m`) bounds each reviewer subprocess and is passed to it as `CURSOR_REVIEW_TIMEOUT`; `review.activityTimeout` (default `15m`) is the `RunReviewAgent` StartToClose and must be at least 1m longer than the reviewer timeout (validated at startup). Heartbeats every 10s with a 1m heartbeat timeout; `FetchDiff`/`PostReview` keep a 10m StartToClose.
 - **Pluggable reviewer**: `review.reviewerCommand` gets `{"repo","prNumber","title","diff"}` on stdin and must print `{"summary","findings":[{file,line,severity,message}]}` on stdout. `cmd/mock-reviewer` is deterministic and needs no credentials. `cmd/cursor-reviewer` (`/app/cursor-reviewer` in the image) runs the headless Cursor CLI: `agent --print --output-format json --model $CURSOR_REVIEW_MODEL --workspace <tmp> --trust --approve-mcps --disable-auto-update`, read-only permissions (`.cursor/cli.json` denies Shell/Write/WebFetch), and the MCP gateway wired via `.cursor/mcp.json` with `${env:GATEWAY_REVIEWER_KEY}` so no key is written to disk. Env: `CURSOR_API_KEY` (required), `CURSOR_REVIEW_MODEL` (default `grok-4.7`), `CURSOR_REVIEW_TIMEOUT` (default `12m`; when run by the orchestrator it is set from `review.reviewerTimeout`), `AGENTFLOW_GATEWAY_URL` (`-` disables the gateway). Exit codes: 0 ok, 1 agent failure (retried), 2 bad input / 3 invalid JSON (non-retryable).
-- **Pluggable sink**: `review.sink.type` is `file` (JSON per PR under `reviews/`) or `github` (requires `GITHUB_TOKEN`). The GitHub sink keeps **one comment per PR**, found by the `<!-- agentflow-review -->` marker and PATCHed in place on retries and new pushes; the comment carries the reviewed head SHA. GitHub 401/403/404/422 (not rate limits) are non-retryable.
+- **Pluggable sink**: `review.sink.type` is `file` (JSON per PR under `reviews/`) or `github` (GitHub App credentials, or `GITHUB_TOKEN` as a PAT fallback). The GitHub sink keeps **one comment per PR**, found by the `<!-- agentflow-review -->` marker and PATCHed in place on retries and new pushes; the comment carries the reviewed head SHA. GitHub 401/403/404/422 (not rate limits) are non-retryable.
+- **GitHub auth**: set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` (PEM contents; escaped `\n` is accepted) or `GITHUB_APP_PRIVATE_KEY_PATH`. The orchestrator mints an RS256 App JWT and exchanges it for an installation token, caching and refreshing it before expiry. If none of the App variables are set, `GITHUB_TOKEN` is used as a PAT. Partial App config or an invalid PEM is a startup/activity error and does not fall back to the PAT. Installation tokens list repos via `GET /installation/repositories`; PAT auth keeps `GET /user/repos`.
 - **Concurrency**: `worker.maxConcurrentActivities` (default 4) caps concurrent activities per worker pod, so at most 4 Cursor CLI processes run at once; extra PRs queue in Temporal. Scale out by adding replicas.
-- **Label-gated reviews**: only PRs carrying a review label are reviewed (`review.labels`; default `agentic-review-default` -> the default model `grok-4.7` / `$CURSOR_REVIEW_MODEL` / `review.defaultModel`, and `agentic-review-claude` -> `claude-opus-5-5-high`; `$CURSOR_REVIEW_MODEL_<KEY>` overrides a rule's model). Unlabeled PRs are skipped. Each (PR, label) pair has its own workflow `review:<repo>#<n>:<key>`, its own upserted comment (the default label uses `<!-- agentflow-review -->`, others `<!-- agentflow-review:<key> -->`) that names the model (`<!-- agentflow-model: ... -->`), and is reviewed once per (head SHA, model): when the label is first seen and on each new push while it stays. The model is passed per workflow to the reviewer (stdin `model` and `CURSOR_REVIEW_MODEL`). The webhook applies the same gating via a `labels` array in the body. With the 15m poll interval, a newly added label is picked up within ~15 minutes.
-- **PR poller** (no public webhook needed): with `poller.enabled`, the orchestrator idempotently creates the Temporal Schedule `poller.scheduleId` (default `pr-poller`, every `poller.interval` = 15m, overlap Skip) running `PRPollerWorkflow`. It lists open PRs for `poller.owner` (all non-archived repos, filtered by `poller.repos` / `poller.excludeRepos`; drafts included unless `includeDrafts` is false), and signal-with-starts a review per review label only when the (head SHA, model) differs from the last reviewed one (workflow status/result, falling back to that label's marker comment). Uses ETags and stops when the GitHub rate limit runs low. Trigger once by hand: `orchestrator trigger-poller`.
-- Set `WEBHOOK_TOKEN` to require an `X-Webhook-Token` header on the webhook; leave it unset only on localhost.
+- **Label-gated reviews**: only PRs carrying a review label are reviewed (`review.labels`; default `agentic-review-default` -> the default model `grok-4.7` / `$CURSOR_REVIEW_MODEL` / `review.defaultModel`, and `agentic-review-claude` -> `claude-opus-5-5-high`; `$CURSOR_REVIEW_MODEL_<KEY>` overrides a rule's model). Unlabeled PRs are skipped. Each (PR, label) pair has its own workflow `review:<repo>#<n>:<key>`, its own upserted comment (the default label uses `<!-- agentflow-review -->`, others `<!-- agentflow-review:<key> -->`) that names the model (`<!-- agentflow-model: ... -->`), and is reviewed once per (head SHA, model): when the label is first seen and on each new push while it stays. The model is passed per workflow to the reviewer (stdin `model` and `CURSOR_REVIEW_MODEL`). With the 15m poll interval, a newly added label is picked up within ~15 minutes.
+- **PR poller**: with `poller.enabled`, the orchestrator idempotently creates the Temporal Schedule `poller.scheduleId` (default `pr-poller`, every `poller.interval` = 15m, overlap Skip) running `PRPollerWorkflow`. It lists open PRs for `poller.owner` (all non-archived repos, filtered by `poller.repos` / `poller.excludeRepos`; drafts included unless `includeDrafts` is false), and signal-with-starts a review per review label only when the (head SHA, model) differs from the last reviewed one (workflow status/result, falling back to that label's marker comment). Uses ETags and stops when the GitHub rate limit runs low. Trigger once by hand: `orchestrator trigger-poller`.
 
-Configuration lives in `orchestrator.config.json` (Temporal host/namespace/task queue, webhook host/port, review settings). Tests: `go test ./...` exercises the workflow against Temporal's test suite.
+Configuration lives in `orchestrator.config.json` (Temporal host/namespace/task queue, HTTP host/port under the existing `webhook` key, review settings). Tests: `go test ./...` exercises the workflow against Temporal's test suite.
 
 ## Deployment
 
@@ -168,13 +166,16 @@ kubectl apply -f deploy/k8s/manifests.yaml
 kubectl -n agent-gateway create configmap orchestrator-config \
   --from-file=config.json=deploy/k8s/orchestrator.config.json
 kubectl -n agent-gateway create secret generic orchestrator-tokens \
-  --from-literal=WEBHOOK_TOKEN="$(openssl rand -hex 24)" \
-  --from-literal=GITHUB_TOKEN="<your-pat-or-empty>"
+  --from-literal=GITHUB_APP_ID="<numeric-app-id>" \
+  --from-literal=GITHUB_APP_INSTALLATION_ID="<numeric-installation-id>" \
+  --from-file=GITHUB_APP_PRIVATE_KEY=./github-app.pem
+# PAT fallback if App credentials are unset:
+#   --from-literal=GITHUB_TOKEN="<your-pat>"
 # set the image in deploy/k8s/orchestrator.yaml, then:
 kubectl apply -f deploy/k8s/orchestrator.yaml
 ```
 
-Point your forge's PR webhook at the orchestrator Service (`/hooks/pr`, with the `X-Webhook-Token` header). Both container configs bind 0.0.0.0, read secrets from env, write runtime data to an `emptyDir` at `/data`, and expose `/healthz` for probes. Services are ClusterIP (the MCP gateway is internal-only; the reviewer reaches it at `http://agent-gateway.agent-gateway.svc.cluster.local/mcp`); expose the orchestrator on your tailnet with the [Tailscale Kubernetes operator](https://tailscale.com/kb/1236/kubernetes-operator) or an ingress of your choice.
+The poller discovers PRs; the orchestrator Service stays ClusterIP and serves `GET /healthz` and `GET /reviews`. Both container configs bind 0.0.0.0, read secrets from env, write runtime data to an `emptyDir` at `/data`, and expose `/healthz` for probes. Services are ClusterIP (the MCP gateway is internal-only; the reviewer reaches it at `http://agent-gateway.agent-gateway.svc.cluster.local/mcp`); expose the orchestrator on your tailnet with the [Tailscale Kubernetes operator](https://tailscale.com/kb/1236/kubernetes-operator) or an ingress of your choice.
 
 ### Option 2: systemd on a plain server (`deploy/systemd/`)
 
@@ -191,7 +192,7 @@ go build -o /opt/agentflow/mock-reviewer ./cmd/mock-reviewer
 #   deploy/systemd/orchestrator.service    control plane on :4819
 ```
 
-Secrets (gateway API keys, `WEBHOOK_TOKEN`, `GITHUB_TOKEN`, `CURSOR_API_KEY` for a real reviewer) go in `/etc/agentflow/*.env` files referenced by the units, not in the configs.
+Secrets (gateway API keys, GitHub App credentials or `GITHUB_TOKEN`, `CURSOR_API_KEY` for a real reviewer) go in `/etc/agentflow/*.env` files referenced by the units, not in the configs.
 
 ## Notes
 

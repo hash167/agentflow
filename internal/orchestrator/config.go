@@ -24,8 +24,8 @@ type SinkConfig struct {
 	// Type is "file" (write JSON under Dir) or "github" (post a PR comment).
 	Type string `json:"type"`
 	Dir  string `json:"dir,omitempty"`
-	// APIBase defaults to https://api.github.com; the token comes from the
-	// GITHUB_TOKEN environment variable at runtime.
+	// APIBase defaults to https://api.github.com; credentials come from
+	// GitHub App env vars or the GITHUB_TOKEN PAT at runtime.
 	APIBase string `json:"apiBase,omitempty"`
 }
 

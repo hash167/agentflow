@@ -15,6 +15,13 @@ func writeConfig(t *testing.T, body string) string {
 	return path
 }
 
+func TestLoadConfigKeepsWebhookField(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"webhook":{"host":"0.0.0.0","port":4819},"review":{"reviewerCommand":["x"]}}`))
+	require.NoError(t, err)
+	require.Equal(t, "0.0.0.0", cfg.Webhook.Host)
+	require.Equal(t, 4819, cfg.Webhook.Port)
+}
+
 func TestWorkerOptionsDefaultCap(t *testing.T) {
 	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["/app/mock-reviewer"]}}`))
 	require.NoError(t, err)

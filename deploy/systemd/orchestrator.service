@@ -7,7 +7,7 @@
 #   sudo cp deploy/systemd/orchestrator.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now orchestrator
 [Unit]
-Description=Code-review orchestrator (Temporal worker + webhook)
+Description=Code-review orchestrator (Temporal worker + PR poller)
 After=network-online.target temporal-dev.service
 Wants=network-online.target
 
@@ -17,7 +17,8 @@ WorkingDirectory=/opt/agentflow
 ExecStart=/opt/agentflow/orchestrator /opt/agentflow/orchestrator.config.json
 Restart=on-failure
 RestartSec=5
-# Put WEBHOOK_TOKEN / GITHUB_TOKEN / CURSOR_API_KEY here (chmod 600):
+# Put GITHUB_APP_ID / GITHUB_APP_INSTALLATION_ID / GITHUB_APP_PRIVATE_KEY
+# (or GITHUB_TOKEN as a PAT fallback) and CURSOR_API_KEY here (chmod 600):
 EnvironmentFile=-/etc/agentflow/orchestrator.env
 NoNewPrivileges=true
 ProtectSystem=strict
