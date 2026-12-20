@@ -89,11 +89,15 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (stri
 }
 
 type reviewerInput struct {
-	Repo     string `json:"repo"`
-	PRNumber int    `json:"prNumber"`
-	Title    string `json:"title"`
-	Diff     string `json:"diff"`
-	Model    string `json:"model,omitempty"`
+	Repo             string          `json:"repo"`
+	PRNumber         int             `json:"prNumber"`
+	Title            string          `json:"title"`
+	Diff             string          `json:"diff"`
+	Model            string          `json:"model,omitempty"`
+	ReviewKind       string          `json:"reviewKind,omitempty"`
+	PreviousHeadSHA  string          `json:"previousHeadSha,omitempty"`
+	PreviousFindings []ReviewFinding `json:"previousFindings,omitempty"`
+	FullDiff         string          `json:"fullDiff,omitempty"`
 }
 
 // RunReviewAgent executes the configured reviewer command (the headless agent
@@ -109,12 +113,16 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		Model:    request.Model,
 	}
 
-	if len(request.Diff) > a.Review.MaxDiffBytes {
-		result.Skipped = fmt.Sprintf("diff is %d bytes, over the %d byte budget", len(request.Diff), a.Review.MaxDiffBytes)
+	reviewDiff := request.Diff
+	if request.ReviewKind == ReviewKindDelta {
+		reviewDiff = request.DeltaDiff
+	}
+	if len(reviewDiff) > a.Review.MaxDiffBytes {
+		result.Skipped = fmt.Sprintf("diff is %d bytes, over the %d byte budget", len(reviewDiff), a.Review.MaxDiffBytes)
 		result.Summary = "Review skipped: " + result.Skipped
 		return result, nil
 	}
-	if strings.TrimSpace(request.Diff) == "" {
+	if strings.TrimSpace(reviewDiff) == "" && request.ReviewKind != ReviewKindDelta {
 		result.Skipped = "empty diff"
 		result.Summary = "Review skipped: empty diff"
 		return result, nil
@@ -137,13 +145,21 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		}
 	}()
 
-	input, err := json.Marshal(reviewerInput{
+	payload := reviewerInput{
 		Repo:     request.Repo,
 		PRNumber: request.PRNumber,
 		Title:    request.Title,
 		Diff:     request.Diff,
 		Model:    request.Model,
-	})
+	}
+	if request.ReviewKind == ReviewKindDelta {
+		payload.Diff = request.DeltaDiff
+		payload.ReviewKind = ReviewKindDelta
+		payload.PreviousHeadSHA = request.PreviousHeadSHA
+		payload.PreviousFindings = request.PreviousFindings
+		payload.FullDiff = request.Diff
+	}
+	input, err := json.Marshal(payload)
 	if err != nil {
 		return result, err
 	}

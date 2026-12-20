@@ -22,6 +22,7 @@ func TestCodeReviewWorkflowCompletes(t *testing.T) {
 	request := ReviewRequest{Repo: "alice/widgets", PRNumber: 7, Diff: "+ fmt.Println(\"x\")"}
 	want := ReviewResult{Repo: "alice/widgets", PRNumber: 7, Summary: "looks fine", Findings: []ReviewFinding{}}
 
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, request).Return(request, nil).Once()
 	env.OnActivity(activities.RunReviewAgent, mock.Anything, request).Return(want, nil).Once()
 	env.OnActivity(activities.PostReview, mock.Anything, want).Return(nil).Once()
 
@@ -55,6 +56,7 @@ func TestCodeReviewWorkflowFetchesDiffFromURL(t *testing.T) {
 	withDiff.Diff = "+ added line"
 
 	env.OnActivity(activities.FetchDiff, mock.Anything, request).Return("+ added line", nil).Once()
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, withDiff).Return(withDiff, nil).Once()
 	env.OnActivity(activities.RunReviewAgent, mock.Anything, withDiff).
 		Return(ReviewResult{Repo: request.Repo, PRNumber: request.PRNumber, Summary: "ok"}, nil).Once()
 	env.OnActivity(activities.PostReview, mock.Anything, mock.Anything).Return(nil).Once()
@@ -105,6 +107,7 @@ func TestRunReviewAgentUsesConfiguredStartToClose(t *testing.T) {
 	env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
 		got[info.ActivityType.Name] = info.Deadline.Sub(info.StartedTime)
 	})
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, request).Return(request, nil).Once()
 	env.OnActivity(activities.RunReviewAgent, mock.Anything, request).
 		Return(ReviewResult{Repo: request.Repo, PRNumber: request.PRNumber, Summary: "ok"}, nil).Once()
 	env.OnActivity(activities.PostReview, mock.Anything, mock.Anything).Return(nil).Once()
