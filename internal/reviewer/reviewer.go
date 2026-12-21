@@ -112,6 +112,57 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
+// IsolatedEnv returns a subprocess environment that keeps only the variables
+// the Cursor CLI and reviewer need. Orchestrator secrets such as GITHUB_TOKEN
+// and WEBHOOK_TOKEN are omitted so a prompt-injected diff cannot leak them.
+func IsolatedEnv(extra ...string) []string {
+	keepExact := map[string]struct{}{
+		"PATH": {}, "HOME": {}, "USER": {}, "LOGNAME": {}, "SHELL": {},
+		"LANG": {}, "TZ": {}, "TMPDIR": {}, "TMP": {}, "TEMP": {},
+		"SSL_CERT_FILE": {}, "SSL_CERT_DIR": {}, "CURL_CA_BUNDLE": {},
+		"HTTP_PROXY": {}, "HTTPS_PROXY": {}, "NO_PROXY": {},
+		"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
+		"NODE_EXTRA_CA_CERTS": {}, "XDG_RUNTIME_DIR": {},
+		"CURSOR_API_KEY": {}, "CURSOR_AGENT_BIN": {},
+		"AGENTFLOW_GATEWAY_URL": {}, "GATEWAY_REVIEWER_KEY": {},
+	}
+	keepPrefix := []string{"CURSOR_", "LC_", "XDG_"}
+	var out []string
+	index := map[string]int{}
+	add := func(kv string) {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || key == "" {
+			return
+		}
+		if i, exists := index[key]; exists {
+			out[i] = kv
+			return
+		}
+		index[key] = len(out)
+		out = append(out, kv)
+	}
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, keep := keepExact[key]; keep {
+			add(kv)
+			continue
+		}
+		for _, prefix := range keepPrefix {
+			if strings.HasPrefix(key, prefix) {
+				add(kv)
+				break
+			}
+		}
+	}
+	for _, kv := range extra {
+		add(kv)
+	}
+	return out
+}
+
 // MCPConfig returns the .cursor/mcp.json content. The key is referenced via
 // ${env:NAME} interpolation so it is never written to disk.
 func MCPConfig(url, keyEnv string) []byte {
@@ -313,7 +364,14 @@ func jsonObjectCandidates(text string) []string {
 			}
 		}
 		if end < 0 {
-			break
+			// Unbalanced '{' (stray brace or unmatched quote): keep scanning
+			// later objects instead of giving up on the rest of the text.
+			next := strings.IndexByte(text[start+1:], '{')
+			if next < 0 {
+				break
+			}
+			start = start + 1 + next
+			continue
 		}
 		out = append(out, text[start:end+1])
 		next := strings.IndexByte(text[end+1:], '{')
@@ -442,7 +500,7 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	cmd := exec.CommandContext(runCtx, cfg.AgentBin, Args(effective, ws, Prompt(in, diffName, gateway))...)
 	cmd.Dir = ws
 	// Isolated HOME per run: concurrent reviews never share ~/.cursor state.
-	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, ".cache"), "XDG_CONFIG_HOME="+filepath.Join(home, ".config"))
+	cmd.Env = IsolatedEnv("HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, ".cache"), "XDG_CONFIG_HOME="+filepath.Join(home, ".config"))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second

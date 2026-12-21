@@ -74,6 +74,8 @@ func (f *fakeCompareGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/user":
+		_ = json.NewEncoder(w).Encode(map[string]string{"login": fakeGitHubLogin})
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/8/comments":
 		_ = json.NewEncoder(w).Encode(f.comments)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/o/r/compare/"):
@@ -146,7 +148,7 @@ func TestPrepareFollowUpDeltaReview(t *testing.T) {
 		Findings: []ReviewFinding{{File: "a.go", Line: 4, Severity: "warning", Message: "leak"}},
 		LabelKey: "default",
 	})
-	f.comments = []issueComment{{ID: 1, Body: prev}}
+	f.comments = []issueComment{botComment(1, prev)}
 	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "ahead", AheadBy: 1}
 	f.compareDiff["aaaaaaa1111111...bbbbbbb2222222"] = "delta-diff"
 	a := followUpActivities(t, f)
@@ -162,10 +164,10 @@ func TestPrepareFollowUpDeltaReview(t *testing.T) {
 
 func TestPrepareFollowUpForcePushFallsBackToFullReview(t *testing.T) {
 	f := newFakeCompareGitHub(t)
-	f.comments = []issueComment{{ID: 1, Body: formatComment(ReviewResult{
+	f.comments = []issueComment{botComment(1, formatComment(ReviewResult{
 		HeadSHA: "aaaaaaa1111111", Summary: "old", LabelKey: "default",
 		Findings: []ReviewFinding{{File: "a.go", Line: 1, Severity: "error", Message: "bug"}},
-	})}}
+	}))}
 	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "diverged", AheadBy: 2, BehindBy: 1}
 	a := followUpActivities(t, f)
 
@@ -178,9 +180,9 @@ func TestPrepareFollowUpForcePushFallsBackToFullReview(t *testing.T) {
 
 func TestPrepareFollowUpCompareFailureFallsBackToFullReview(t *testing.T) {
 	f := newFakeCompareGitHub(t)
-	f.comments = []issueComment{{ID: 1, Body: formatComment(ReviewResult{
+	f.comments = []issueComment{botComment(1, formatComment(ReviewResult{
 		HeadSHA: "aaaaaaa1111111", Summary: "old", LabelKey: "default",
-	})}}
+	}))}
 	f.compareFail["aaaaaaa1111111...bbbbbbb2222222"] = 500
 	a := followUpActivities(t, f)
 
@@ -191,9 +193,9 @@ func TestPrepareFollowUpCompareFailureFallsBackToFullReview(t *testing.T) {
 
 func TestPrepareFollowUpSkippedPriorReviewFallsBack(t *testing.T) {
 	f := newFakeCompareGitHub(t)
-	f.comments = []issueComment{{ID: 1, Body: formatComment(ReviewResult{
+	f.comments = []issueComment{botComment(1, formatComment(ReviewResult{
 		HeadSHA: "aaaaaaa1111111", Summary: "Review skipped: diff too large", Skipped: "diff too large", LabelKey: "default",
-	})}}
+	}))}
 	a := followUpActivities(t, f)
 	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
 	require.Empty(t, got.ReviewKind)
