@@ -240,3 +240,23 @@ func TestSameSHA(t *testing.T) {
 	require.True(t, sameSHA("abcdef123456", "abcdef1"))
 	require.False(t, sameSHA("abcdef1", "fffffff"))
 }
+
+func TestPrepareFollowUpDoesNotTreatQuotedSkipTextAsSkipped(t *testing.T) {
+	f := newFakeCompareGitHub(t)
+	prev := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111",
+		Summary: `Reviewed followup.go where "Review skipped:" is checked.`,
+		Findings: []ReviewFinding{
+			{File: "internal/orchestrator/followup.go", Line: 66, Severity: "info", Message: `checks "Review skipped:"`},
+		},
+		LabelKey: "default",
+	})
+	f.comments = []issueComment{botComment(1, prev)}
+	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "ahead", AheadBy: 1}
+	f.compareDiff["aaaaaaa1111111...bbbbbbb2222222"] = "delta-diff"
+	a := followUpActivities(t, f)
+
+	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Equal(t, ReviewKindDelta, got.ReviewKind)
+	require.Equal(t, "delta-diff", got.DeltaDiff)
+}

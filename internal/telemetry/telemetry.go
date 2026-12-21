@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -216,20 +217,29 @@ func newExporter(ctx context.Context, endpoint, protocol string) (sdktrace.SpanE
 		}
 		return otlptracegrpc.New(ctx, opts...)
 	}
-	opts := []otlptracehttp.Option{otlptracehttp.WithEndpointURL(ensureURL(endpoint))}
+	rawURL := ensureURL(endpoint)
 	if strings.HasPrefix(endpoint, "http://") || (!strings.Contains(endpoint, "://") && !strings.Contains(endpoint, "443")) {
-		opts = []otlptracehttp.Option{
-			otlptracehttp.WithEndpoint(stripScheme(endpoint)),
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return nil, err
+		}
+		opts := []otlptracehttp.Option{
+			otlptracehttp.WithEndpoint(u.Host),
 			otlptracehttp.WithInsecure(),
 		}
+		if u.Path != "" && u.Path != "/" {
+			opts = append(opts, otlptracehttp.WithURLPath(u.Path))
+		}
+		return otlptracehttp.New(ctx, opts...)
 	}
-	return otlptracehttp.New(ctx, opts...)
+	return otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(rawURL))
 }
 
 func stripScheme(endpoint string) string {
 	e := strings.TrimSpace(endpoint)
 	e = strings.TrimPrefix(e, "https://")
 	e = strings.TrimPrefix(e, "http://")
+	e = strings.TrimRight(e, "/")
 	e = strings.TrimSuffix(e, "/v1/traces")
 	return e
 }

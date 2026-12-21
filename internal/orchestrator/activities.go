@@ -286,6 +286,10 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	telemetry.RecordAttemptStarted(ctx, "RunReviewAgent", c, attemptExtra...)
 
 	timeout, _, _ := a.Review.Timeouts()
+	reviewDiff := request.Diff
+	if request.ReviewKind == ReviewKindDelta {
+		reviewDiff = request.DeltaDiff
+	}
 	ctx, invoke := startSpanLinked(ctx, telemetry.SpanInvokeAgent, request.TraceLink, c,
 		attribute.String(telemetry.AttrGenAIOp, "invoke_agent"),
 		attribute.String(telemetry.AttrGenAIProvider, telemetry.ProviderCursor),
@@ -294,8 +298,8 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		attribute.String(telemetry.AttrReviewerVersion, telemetry.ServiceVersion),
 		attribute.String(telemetry.AttrConfigHash, a.Review.Hash()),
 		attribute.Int(telemetry.AttrReviewerTimeoutS, int(timeout.Seconds())),
-		attribute.Int(telemetry.AttrDiffBytes, len(request.Diff)),
-		attribute.String(telemetry.AttrDiffSHA256, diffSHA256(request.Diff)),
+		attribute.Int(telemetry.AttrDiffBytes, len(reviewDiff)),
+		attribute.String(telemetry.AttrDiffSHA256, diffSHA256(reviewDiff)),
 	)
 	var stderrTail string
 	defer func() {
@@ -305,10 +309,6 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		telemetry.RecordAttemptFinished(ctx, "RunReviewAgent", outcome, telemetry.Classify(err, stderrTail), c, attemptExtra...)
 	}()
 
-	reviewDiff := request.Diff
-	if request.ReviewKind == ReviewKindDelta {
-		reviewDiff = request.DeltaDiff
-	}
 	if reason := diffOverBudget(reviewDiff, a.Review.MaxDiffBytes); reason != "" {
 		result.Skipped = reason
 		result.Summary = "Review skipped: " + result.Skipped

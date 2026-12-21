@@ -139,7 +139,7 @@ func (p *AppTokenProvider) exchange(ctx context.Context, now time.Time) (string,
 	}
 	if resp.StatusCode >= 300 {
 		err := fmt.Errorf("exchanging GitHub App installation token: HTTP %d: %.300s", resp.StatusCode, body)
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+		if !isGitHubRateLimited(resp) && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound) {
 			return "", time.Time{}, temporal.NewNonRetryableApplicationError(err.Error(), "GitHubAppAuthError", err)
 		}
 		return "", time.Time{}, err
@@ -195,7 +195,7 @@ func (p *AppTokenProvider) CommentAuthor(ctx context.Context) (string, error) {
 	}
 	if resp.StatusCode >= 300 {
 		err := fmt.Errorf("looking up GitHub App slug: HTTP %d: %.300s", resp.StatusCode, body)
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+		if !isGitHubRateLimited(resp) && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound) {
 			return "", temporal.NewNonRetryableApplicationError(err.Error(), "GitHubAppAuthError", err)
 		}
 		return "", err

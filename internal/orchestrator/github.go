@@ -57,10 +57,17 @@ func (e *GitHubError) Permanent() bool {
 
 // asTemporalError wraps permanent GitHub failures as non-retryable.
 func asTemporalError(err error) error {
-	if ghErr, ok := err.(*GitHubError); ok && ghErr.Permanent() {
+	var ghErr *GitHubError
+	if errors.As(err, &ghErr) && ghErr.Permanent() {
 		return temporal.NewNonRetryableApplicationError(ghErr.Error(), "GitHubPermanentError", ghErr)
 	}
 	return err
+}
+
+func isGitHubRateLimited(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusTooManyRequests ||
+		resp.Header.Get("X-RateLimit-Remaining") == "0" ||
+		resp.Header.Get("Retry-After") != ""
 }
 
 // GitHubClient is a minimal REST client with ETag caching for GETs.
@@ -129,7 +136,7 @@ func (c *GitHubClient) do(ctx context.Context, method, path, accept string, payl
 		return data, link, nil
 	}
 	var ghErr *GitHubError
-	if c.Tokens != nil && errors.As(err, &ghErr) && ghErr.Status == http.StatusUnauthorized {
+	if c.Tokens != nil && c.Tokens.AppAuth() && errors.As(err, &ghErr) && ghErr.Status == http.StatusUnauthorized {
 		c.Tokens.Invalidate()
 		return c.doOnce(ctx, method, path, accept, payload, op)
 	}
@@ -195,8 +202,7 @@ func (c *GitHubClient) doOnce(ctx context.Context, method, path, accept string, 
 		return nil, "", err
 	}
 	if resp.StatusCode >= 300 {
-		rateLimited := resp.StatusCode == http.StatusTooManyRequests ||
-			resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""
+		rateLimited := isGitHubRateLimited(resp)
 		return nil, "", &GitHubError{Status: resp.StatusCode, Op: op, Body: string(data), RateLimited: rateLimited}
 	}
 	link := resp.Header.Get("Link")

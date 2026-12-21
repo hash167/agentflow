@@ -63,7 +63,8 @@ func (a *Activities) previousReview(ctx context.Context, request ReviewRequest) 
 			return "", nil, false, nil
 		}
 		body := comment.Body
-		return HeadSHAFromComment(body), FindingsFromComment(body), strings.Contains(body, "Review skipped:"), nil
+		skipped := !findingsMarkerRe.MatchString(body) && strings.Contains(body, "Review skipped:")
+		return HeadSHAFromComment(body), FindingsFromComment(body), skipped, nil
 	}
 	return a.previousReviewFromFile(request)
 }

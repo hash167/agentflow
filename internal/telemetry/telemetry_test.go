@@ -260,3 +260,25 @@ func TestInitInvalidEndpointFallsBack(t *testing.T) {
 	h.ForceFlush(50 * time.Millisecond)
 	h.Shutdown(50 * time.Millisecond)
 }
+
+func TestTruncateUTF8(t *testing.T) {
+	require.Equal(t, "a…", Truncate("aé!", 2))
+	require.Equal(t, "aé…", Truncate("aé!", 3))
+	require.Equal(t, "aé!", Truncate("aé!", 4))
+	// Pre-existing invalid UTF-8 byte early in the string must not truncate to "".
+	require.Equal(t, "\xffhe…", Truncate("\xffhello", 3))
+}
+
+func TestNewExporterHTTPWithPathAndTrailingSlash(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://127.0.0.1:4318",
+		"http://127.0.0.1:4318/v1/traces",
+		"http://127.0.0.1:4318/v1/traces/",
+		"127.0.0.1:4318",
+	} {
+		exp, err := newExporter(context.Background(), endpoint, "http/protobuf")
+		require.NoError(t, err, endpoint)
+		require.NotNil(t, exp)
+		_ = exp.Shutdown(context.Background())
+	}
+}

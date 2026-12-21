@@ -82,6 +82,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
 	}
 
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return nil, fmt.Errorf("port must be between 1 and 65535, got %d", cfg.Port)
+	}
 	if len(cfg.APIKeys) == 0 {
 		return nil, fmt.Errorf("config must define at least one API key")
 	}
@@ -107,11 +110,16 @@ func Load(path string) (*Config, error) {
 		seenKeys[apiKey.Key] = true
 	}
 
+	seenUpstreams := map[string]bool{}
 	for i := range cfg.Upstreams {
 		upstream := &cfg.Upstreams[i]
 		if !upstreamNameRe.MatchString(upstream.Name) {
 			return nil, fmt.Errorf("upstream name %q must be lowercase alphanumeric with dashes", upstream.Name)
 		}
+		if seenUpstreams[upstream.Name] {
+			return nil, fmt.Errorf("duplicate upstream name %q", upstream.Name)
+		}
+		seenUpstreams[upstream.Name] = true
 		switch upstream.Transport.Type {
 		case "stdio":
 			if upstream.Transport.Command == "" {
