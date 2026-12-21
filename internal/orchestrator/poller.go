@@ -214,8 +214,8 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (ListOpenPRsResult, error)
 	}
 	sort.Strings(result.Repos)
 	for _, repo := range result.Repos {
-		if gh.RateRemaining >= 0 && gh.RateRemaining < minRemaining {
-			activity.GetLogger(ctx).Warn("github rate limit low; stopping this poll early", "remaining", gh.RateRemaining)
+		if remaining := gh.Remaining(); remaining >= 0 && remaining < minRemaining {
+			activity.GetLogger(ctx).Warn("github rate limit low; stopping this poll early", "remaining", remaining)
 			break
 		}
 		activity.RecordHeartbeat(ctx, repo)
@@ -246,10 +246,10 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (ListOpenPRsResult, error)
 }
 
 // LastReviewedTargets returns, per target workflow ID, the (head SHA, model)
-// last reviewed or currently under review: first from the target workflow's
-// status query (running and closed executions within retention), then from
-// the head/model markers in that label's comment. Comments without a model
-// marker (pre-label reviews) do not count, so labelling a PR reviews it.
+// last reviewed or currently under review: first from a running or
+// successfully completed workflow (failed executions do not count), then
+// from the head/model markers in that label's comment. Comments without a
+// model marker (pre-label reviews) do not count, so labelling a PR reviews it.
 func (a *Activities) LastReviewedTargets(ctx context.Context, targets []ReviewTarget) (map[string]Reviewed, error) {
 	out := map[string]Reviewed{}
 	for _, t := range targets {
@@ -265,6 +265,11 @@ func (a *Activities) LastReviewedTargets(ctx context.Context, targets []ReviewTa
 			}
 			comment, err := gh.FindReviewComment(ctx, t.Repo, t.PRNumber, MarkerFor(t.LabelKey))
 			if err != nil {
+				var ghErr *GitHubError
+				if errors.As(err, &ghErr) && !ghErr.RateLimited && (ghErr.Status == 403 || ghErr.Status == 404) {
+					activity.GetLogger(ctx).Warn("skipping review comment lookup", "target", t.Key(), "error", err.Error())
+					continue
+				}
 				return nil, asTemporalError(err)
 			}
 			if comment != nil {
@@ -283,6 +288,27 @@ func (a *Activities) reviewedFromWorkflow(ctx context.Context, workflowID string
 	}
 	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+
+	desc, err := a.Temporal.DescribeWorkflowExecution(qctx, workflowID, "")
+	if err != nil {
+		var notFound *serviceerror.NotFound
+		if !errors.As(err, &notFound) {
+			activity.GetLogger(ctx).Warn("workflow describe failed", "workflow", workflowID, "error", err.Error())
+		}
+		return Reviewed{}
+	}
+	info := desc.GetWorkflowExecutionInfo()
+	if info == nil {
+		return Reviewed{}
+	}
+	switch info.GetStatus() {
+	case enums.WORKFLOW_EXECUTION_STATUS_RUNNING, enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+	default:
+		// Failed, terminated, timed out or cancelled: do not treat HeadSHA as
+		// reviewed, otherwise the poller never retries until a new push.
+		return Reviewed{}
+	}
+
 	resp, err := a.Temporal.QueryWorkflow(qctx, workflowID, "", QueryStatus)
 	if err != nil {
 		var notFound *serviceerror.NotFound
@@ -293,6 +319,15 @@ func (a *Activities) reviewedFromWorkflow(ctx context.Context, workflowID string
 	}
 	var status Status
 	if err := resp.Get(&status); err != nil {
+		return Reviewed{}
+	}
+	if info.GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+		if status.LastResult != nil && status.LastResult.HeadSHA != "" {
+			return Reviewed{HeadSHA: status.LastResult.HeadSHA, Model: status.LastResult.Model}
+		}
+		if status.Phase == "done" && status.HeadSHA != "" {
+			return Reviewed{HeadSHA: status.HeadSHA, Model: status.Model}
+		}
 		return Reviewed{}
 	}
 	if status.HeadSHA != "" {

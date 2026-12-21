@@ -9,17 +9,24 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
+
+	"agent-gateway/internal/reviewer"
 )
+
+var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 type Activities struct {
 	Review ReviewConfig
@@ -54,14 +61,48 @@ func (a *Activities) apiBase() string {
 	return "https://api.github.com"
 }
 
+func (a *Activities) canonicalGitHubDiffURL(repo string, pr int) string {
+	return fmt.Sprintf("%s/repos/%s/pulls/%d", a.apiBase(), repo, pr)
+}
+
+// resolveDiffURL returns the URL FetchDiff should download. GitHub API URLs
+// and the github sink always use the PR identified by repo/prNumber so a
+// caller-supplied diffUrl cannot redirect GITHUB_TOKEN at another repository.
+func (a *Activities) resolveDiffURL(request ReviewRequest) (string, bool, error) {
+	raw := strings.TrimSpace(request.DiffURL)
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false, temporal.NewNonRetryableApplicationError("diffUrl must be an absolute http(s) URL", "DiffFetchPermanent", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", false, temporal.NewNonRetryableApplicationError("diffUrl must be an absolute http(s) URL", "DiffFetchPermanent", nil)
+	}
+	api, err := url.Parse(a.apiBase() + "/")
+	if err != nil {
+		return "", false, err
+	}
+	githubAPI := strings.EqualFold(parsed.Host, api.Host) || a.Review.Sink.Type == "github"
+	if !githubAPI {
+		return raw, false, nil
+	}
+	if !githubRepoRe.MatchString(request.Repo) || request.PRNumber <= 0 {
+		return "", false, temporal.NewNonRetryableApplicationError("repo and prNumber are required to fetch a GitHub diff", "DiffFetchPermanent", nil)
+	}
+	return a.canonicalGitHubDiffURL(request.Repo, request.PRNumber), true, nil
+}
+
 // FetchDiff downloads the unified diff for a review request.
 func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, request.DiffURL, nil)
+	diffURL, attachToken, err := a.resolveDiffURL(request)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, diffURL, nil)
 	if err != nil {
 		return "", err
 	}
 	// GitHub API PR URLs need the token and the diff media type.
-	if strings.HasPrefix(request.DiffURL, a.apiBase()+"/") {
+	if attachToken {
 		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -73,7 +114,7 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (stri
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		err := fmt.Errorf("fetching diff from %s: HTTP %d", request.DiffURL, response.StatusCode)
+		err := fmt.Errorf("fetching diff from %s: HTTP %d", diffURL, response.StatusCode)
 		switch response.StatusCode {
 		case http.StatusUnauthorized, http.StatusNotFound:
 			return "", temporal.NewNonRetryableApplicationError(err.Error(), "DiffFetchPermanent", nil)
@@ -159,9 +200,18 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		// Per-workflow model (also in the stdin payload).
 		extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
 	}
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
+	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...).
+	cmd.Env = reviewer.IsolatedEnv(extraEnv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// SIGTERM first so cursor-reviewer can tear down the CLI process group;
+	// WaitDelay then escalates to SIGKILL of the reviewer itself.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
+	cmd.WaitDelay = 10 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = io.MultiWriter(os.Stderr, &tailBuffer{buf: &stderr, max: 2048})
 	output, err := cmd.Output()

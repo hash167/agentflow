@@ -37,6 +37,24 @@ func TestExtractVerdictSkipsNonVerdictObjects(t *testing.T) {
 	require.Empty(t, v.Findings)
 }
 
+func TestExtractVerdictSkipsUnbalancedBrace(t *testing.T) {
+	v, err := ExtractVerdict(`prose with a stray { brace then {"summary":"ok","findings":[]}`)
+	require.NoError(t, err)
+	require.Equal(t, "ok", v.Summary)
+}
+
+func TestIsolatedEnvDropsOrchestratorSecrets(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "gh-secret")
+	t.Setenv("WEBHOOK_TOKEN", "wh-secret")
+	t.Setenv("CURSOR_API_KEY", "cursor-key")
+	env := IsolatedEnv("CURSOR_REVIEW_MODEL=grok-4.7")
+	joined := strings.Join(env, "\n")
+	require.NotContains(t, joined, "GITHUB_TOKEN=")
+	require.NotContains(t, joined, "WEBHOOK_TOKEN=")
+	require.Contains(t, joined, "CURSOR_API_KEY=cursor-key")
+	require.Contains(t, joined, "CURSOR_REVIEW_MODEL=grok-4.7")
+}
+
 func TestExtractVerdictRejects(t *testing.T) {
 	for name, text := range map[string]string{
 		"no json":       "I could not review this.",
@@ -92,6 +110,7 @@ func fakeAgent(t *testing.T, stdout string, exit int) (string, string) {
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + "\n" +
 		"cat .cursor/mcp.json >> " + record + " 2>/dev/null\n" +
 		"echo HOME=$HOME >> " + record + "\n" +
+		"echo GITHUB_TOKEN=$GITHUB_TOKEN >> " + record + "\n" +
 		"cat " + out + "\nexit " + string(rune('0'+exit)) + "\n"
 	bin := filepath.Join(dir, "agent")
 	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
@@ -110,6 +129,7 @@ func runWith(t *testing.T, bin string, input string) (int, string, string) {
 const sampleInput = `{"repo":"o/r","prNumber":1,"title":"t","diff":"+++ b/a.go\n@@ -0,0 +1 @@\n+x"}`
 
 func TestRunSuccess(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "must-not-leak")
 	bin, record := fakeAgent(t, `{"type":"result","subtype":"success","is_error":false,"result":"`+"```json\\n{\\\"summary\\\":\\\"fine\\\",\\\"findings\\\":[]}\\n```"+`"}`, 0)
 	code, stdout, stderr := runWith(t, bin, sampleInput)
 	require.Equal(t, ExitOK, code, stderr)
@@ -122,6 +142,8 @@ func TestRunSuccess(t *testing.T) {
 		require.Contains(t, string(rec), want)
 	}
 	require.NotContains(t, string(rec), "gw-secret", "key must not be written to disk")
+	require.Contains(t, string(rec), "GITHUB_TOKEN=\n")
+	require.NotContains(t, string(rec), "must-not-leak")
 }
 
 func TestRunInvalidVerdictExits3(t *testing.T) {

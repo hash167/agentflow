@@ -62,8 +62,16 @@ type GitHubClient struct {
 
 	mu    sync.Mutex
 	etags map[string]cachedResponse
+	login string
 	// RateRemaining is the last seen X-RateLimit-Remaining (-1 if unknown).
 	RateRemaining int
+}
+
+// Remaining returns the last seen GitHub rate-limit remainder.
+func (c *GitHubClient) Remaining() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.RateRemaining
 }
 
 type cachedResponse struct {
@@ -194,17 +202,53 @@ type issueComment struct {
 	ID      int64  `json:"id"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
+	User    struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+func (c *GitHubClient) authenticatedLogin(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.login != "" {
+		login := c.login
+		c.mu.Unlock()
+		return login, nil
+	}
+	c.mu.Unlock()
+	data, _, err := c.do(ctx, http.MethodGet, "/user", "", nil, "get authenticated user")
+	if err != nil {
+		return "", err
+	}
+	var user struct {
+		Login string `json:"login"`
+	}
+	if err := json.Unmarshal(data, &user); err != nil {
+		return "", fmt.Errorf("github get authenticated user: decoding: %w", err)
+	}
+	if user.Login == "" {
+		return "", fmt.Errorf("github get authenticated user: empty login")
+	}
+	c.mu.Lock()
+	c.login = user.Login
+	c.mu.Unlock()
+	return user.Login, nil
 }
 
 // FindReviewComment returns the comment carrying marker on a PR, if any.
+// Only comments authored by the authenticated token user are trusted, so a
+// third party cannot plant a marker that skips reviews or hijacks PATCH.
 // Markers end in " -->", so the default marker never matches a keyed one.
 func (c *GitHubClient) FindReviewComment(ctx context.Context, repo string, pr int, marker string) (*issueComment, error) {
+	login, err := c.authenticatedLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
 	comments, err := getAll[issueComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", repo, pr), "list comments")
 	if err != nil {
 		return nil, err
 	}
 	for i := range comments {
-		if strings.Contains(comments[i].Body, marker) {
+		if strings.EqualFold(comments[i].User.Login, login) && strings.Contains(comments[i].Body, marker) {
 			return &comments[i], nil
 		}
 	}

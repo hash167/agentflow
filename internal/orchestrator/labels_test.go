@@ -73,7 +73,7 @@ func TestPostReviewOneCommentPerLabel(t *testing.T) {
 	a := githubActivities(t, f)
 	ctx := context.Background()
 	// A pre-label AgentFlow comment exists; the default label reuses it.
-	f.comments = append(f.comments, issueComment{ID: 50, Body: ReviewMarker + "\n<!-- agentflow-head: 1111111 -->\nold"})
+	f.comments = append(f.comments, botComment(50, ReviewMarker+"\n<!-- agentflow-head: 1111111 -->\nold"))
 
 	def := ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1", Summary: "d", LabelKey: "default", Label: LabelDefault, Model: "grok-4.7"}
 	cl := ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1", Summary: "c", LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high"}
@@ -100,7 +100,7 @@ func TestPostReviewOneCommentPerLabel(t *testing.T) {
 func TestLastReviewedTargetsIgnoresPreLabelComments(t *testing.T) {
 	f := newFakeGitHub(t)
 	a := githubActivities(t, f)
-	f.comments = append(f.comments, issueComment{ID: 50, Body: ReviewMarker + "\n<!-- agentflow-head: aaaaaaa1 -->\nold"})
+	f.comments = append(f.comments, botComment(50, ReviewMarker+"\n<!-- agentflow-head: aaaaaaa1 -->\nold"))
 	pr := PRInfo{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1"}
 	targets := []ReviewTarget{
 		{PRInfo: pr, LabelKey: "default", Label: LabelDefault, Model: "grok-4.7"},
