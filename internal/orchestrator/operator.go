@@ -465,7 +465,9 @@ func (a *Activities) startTargetReview(ctx context.Context, t ReviewTarget) erro
 	if a.Temporal == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), reviewRequestForTarget(a.apiBase(), t))
+	request := reviewRequestForTarget(a.apiBase(), t)
+	request.ApproveOnClean = a.Review.EffectiveApproveOnClean(t.LabelKey)
+	return StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), request)
 }
 
 func reviewRequestForTarget(apiBase string, t ReviewTarget) ReviewRequest {

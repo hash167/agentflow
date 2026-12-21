@@ -100,6 +100,47 @@ func TestReviewTimeoutsFromConfig(t *testing.T) {
 	require.Equal(t, 25*time.Minute, a)
 }
 
+func TestApproveOnCleanDefaultsFalseAndDecodes(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]}}`))
+	require.NoError(t, err)
+	require.False(t, cfg.Review.ApproveOnClean)
+	require.False(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
+	for _, rule := range cfg.Review.Labels {
+		require.Nil(t, rule.ApproveOnClean)
+	}
+
+	cfg, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"approveOnClean":true}}`))
+	require.NoError(t, err)
+	require.True(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.True(t, cfg.Review.EffectiveApproveOnClean("claude"))
+}
+
+func TestApproveOnCleanPerLabelOverride(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"approveOnClean":true,
+		"labels":[
+			{"label":"agentic-review-default","key":"default"},
+			{"label":"agentic-review-claude","key":"claude","approveOnClean":false}
+		]}}`))
+	require.NoError(t, err)
+	require.True(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
+	require.NotNil(t, cfg.Review.Labels[1].ApproveOnClean)
+	require.False(t, *cfg.Review.Labels[1].ApproveOnClean)
+
+	cfg, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],
+		"labels":[
+			{"label":"agentic-review-default","key":"default","approveOnClean":true},
+			{"label":"agentic-review-claude","key":"claude"}
+		]}}`))
+	require.NoError(t, err)
+	require.False(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
+}
+
 func TestReviewTimeoutsRejectActivityNotAboveReviewer(t *testing.T) {
 	for _, body := range []string{
 		`{"review":{"reviewerCommand":["x"],"reviewerTimeout":"15m","activityTimeout":"15m"}}`,

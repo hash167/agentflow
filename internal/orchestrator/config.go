@@ -54,6 +54,10 @@ type ReviewConfig struct {
 	// DefaultModel is the model for rules without one; empty falls back to
 	// $CURSOR_REVIEW_MODEL, then grok-4.7.
 	DefaultModel string `json:"defaultModel,omitempty"`
+	// ApproveOnClean, when true, submits a GitHub APPROVE review after a
+	// clean agent review (no warnings/errors, not skipped). Default false
+	// keeps comment-only behavior. Individual labels may override this.
+	ApproveOnClean bool `json:"approveOnClean,omitempty"`
 }
 
 const (

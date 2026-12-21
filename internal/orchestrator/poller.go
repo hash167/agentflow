@@ -431,7 +431,9 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 	}
 	started := []string{}
 	for _, t := range targets {
-		if err := StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), reviewRequestForTarget(a.apiBase(), t)); err != nil {
+		request := reviewRequestForTarget(a.apiBase(), t)
+		request.ApproveOnClean = a.Review.EffectiveApproveOnClean(t.LabelKey)
+		if err := StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), request); err != nil {
 			return started, err
 		}
 		started = append(started, fmt.Sprintf("%s#%d:%s@%.7s(%s)", t.Repo, t.PRNumber, t.LabelKey, t.HeadSHA, t.Model))

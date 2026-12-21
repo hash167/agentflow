@@ -18,6 +18,9 @@ type LabelRule struct {
 	// review.defaultModel, else $CURSOR_REVIEW_MODEL, else grok-4.7.
 	// $CURSOR_REVIEW_MODEL_<KEY> (e.g. CURSOR_REVIEW_MODEL_CLAUDE) overrides it.
 	Model string `json:"model,omitempty"`
+	// ApproveOnClean overrides review.approveOnClean for this label when set.
+	// Nil means inherit the global setting.
+	ApproveOnClean *bool `json:"approveOnClean,omitempty"`
 }
 
 const (
@@ -102,6 +105,39 @@ func MarkerFor(key string) string {
 		return ReviewMarker
 	}
 	return "<!-- agentflow-review:" + key + " -->"
+}
+
+// ApprovalMarker is the hidden marker on AgentFlow APPROVE reviews for the
+// default label. Other keys use ApprovalMarkerFor so one label never
+// dismisses another label's approval.
+const ApprovalMarker = "<!-- agentflow-approval -->"
+
+// ApprovalMarkerFor is the approval-review marker for a label key.
+func ApprovalMarkerFor(key string) string {
+	if key == "" || key == "default" {
+		return ApprovalMarker
+	}
+	return "<!-- agentflow-approval:" + key + " -->"
+}
+
+// EffectiveApproveOnClean reports whether this rule should submit GitHub
+// approvals: the per-label override when set, otherwise the global setting.
+func (r LabelRule) EffectiveApproveOnClean(global bool) bool {
+	if r.ApproveOnClean != nil {
+		return *r.ApproveOnClean
+	}
+	return global
+}
+
+// EffectiveApproveOnClean returns the approve-on-clean setting for a label
+// key. Unknown or empty keys inherit the global review.approveOnClean value.
+func (c ReviewConfig) EffectiveApproveOnClean(labelKey string) bool {
+	for _, r := range c.Labels {
+		if r.Key == labelKey {
+			return r.EffectiveApproveOnClean(c.ApproveOnClean)
+		}
+	}
+	return c.ApproveOnClean
 }
 
 var modelMarkerRe = regexp.MustCompile(`<!-- agentflow-model: ([^ ]+) -->`)

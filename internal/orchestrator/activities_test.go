@@ -12,6 +12,156 @@ import (
 	"go.temporal.io/sdk/testsuite"
 )
 
+func TestCleanForApproval(t *testing.T) {
+	require.True(t, ReviewResult{}.CleanForApproval())
+	require.True(t, ReviewResult{Findings: []ReviewFinding{{Severity: "info", Message: "nits"}}}.CleanForApproval())
+	require.True(t, ReviewResult{Findings: []ReviewFinding{{Severity: "INFO", Message: "nits"}}}.CleanForApproval())
+	require.False(t, ReviewResult{Findings: []ReviewFinding{{Severity: "warning", Message: "w"}}}.CleanForApproval())
+	require.False(t, ReviewResult{Findings: []ReviewFinding{{Severity: "WARNING", Message: "w"}}}.CleanForApproval())
+	require.False(t, ReviewResult{Findings: []ReviewFinding{{Severity: "error", Message: "e"}}}.CleanForApproval())
+	require.False(t, ReviewResult{Findings: []ReviewFinding{{Severity: "Error", Message: "e"}}}.CleanForApproval())
+	require.False(t, ReviewResult{Skipped: "empty diff"}.CleanForApproval())
+	require.False(t, ReviewResult{Skipped: "too big", Findings: []ReviewFinding{{Severity: "info"}}}.CleanForApproval())
+}
+
+func TestRunReviewAgentCopiesApproveOnClean(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	a := &Activities{Review: ReviewConfig{MaxDiffBytes: 1000, ReviewerCommand: []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"ok","findings":[]}'`}}}
+	env.RegisterActivity(a)
+	future, err := env.ExecuteActivity(a.RunReviewAgent, ReviewRequest{Repo: "o/r", PRNumber: 1, Diff: "+x", LabelKey: "default", ApproveOnClean: true})
+	require.NoError(t, err)
+	var result ReviewResult
+	require.NoError(t, future.Get(&result))
+	require.True(t, result.ApproveOnClean)
+}
+
+func TestPostReviewApprovesCleanResults(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		findings []ReviewFinding
+	}{
+		{name: "zero findings"},
+		{name: "info only", findings: []ReviewFinding{{File: "a.go", Severity: "info", Message: "note"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			a := githubActivities(t, f)
+			result := ReviewResult{
+				Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "clean",
+				Findings: tc.findings, LabelKey: "default", Label: LabelDefault, Model: "grok-4.7",
+				ApproveOnClean: true,
+			}
+			require.NoError(t, a.postToGitHub(context.Background(), result))
+			require.Equal(t, 1, f.posts)
+			require.Equal(t, 1, f.approvalPosts)
+			require.Equal(t, "abc1234deadbeef", f.lastApproval["commit_id"])
+			require.Equal(t, "APPROVE", f.lastApproval["event"])
+			require.Contains(t, f.lastApproval["body"], ApprovalMarker)
+			require.Contains(t, f.lastApproval["body"], "grok-4.7")
+			require.Contains(t, f.lastApproval["body"], LabelDefault)
+			require.Contains(t, f.lastApproval["body"], "`abc1234deadb`")
+		})
+	}
+}
+
+func TestPostReviewDoesNotApproveWhenDisabled(t *testing.T) {
+	f := newFakeGitHub(t)
+	a := githubActivities(t, f)
+	require.NoError(t, a.postToGitHub(context.Background(), ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "clean",
+	}))
+	require.Equal(t, 1, f.posts)
+	require.Equal(t, 0, f.approvalPosts)
+}
+
+func TestPostReviewDirtyOrSkippedDismissesOwnApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result ReviewResult
+		want   string
+	}{
+		{
+			name: "warning",
+			result: ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Summary: "warn",
+				Findings: []ReviewFinding{{File: "a.go", Severity: "warning", Message: "w"}},
+				LabelKey: "default", ApproveOnClean: true},
+			want: "has warnings/errors",
+		},
+		{
+			name: "error",
+			result: ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Summary: "err",
+				Findings: []ReviewFinding{{File: "a.go", Severity: "error", Message: "e"}},
+				LabelKey: "default", ApproveOnClean: true},
+			want: "has warnings/errors",
+		},
+		{
+			name: "skipped",
+			result: ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Summary: "Review skipped: empty diff",
+				Skipped: "empty diff", LabelKey: "default", ApproveOnClean: true},
+			want: "was skipped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			f.reviews = []PullReview{
+				{ID: 1, Body: "LGTM", State: "APPROVED", CommitID: "aaaaaaa1111111"},
+				{ID: 2, Body: ApprovalMarker + "\nours", State: "APPROVED", CommitID: "aaaaaaa1111111"},
+				{ID: 3, Body: ApprovalMarkerFor("claude") + "\nclaude", State: "APPROVED", CommitID: "aaaaaaa1111111"},
+			}
+			a := githubActivities(t, f)
+			require.NoError(t, a.postToGitHub(context.Background(), tc.result))
+			require.Equal(t, 0, f.approvalPosts)
+			require.Equal(t, 1, f.dismissals)
+			require.Contains(t, f.lastDismiss["message"], "bbbbbbb22222")
+			require.Contains(t, f.lastDismiss["message"], tc.want)
+			require.Equal(t, "APPROVED", f.reviews[0].State, "human approval must stay")
+			require.Equal(t, "DISMISSED", f.reviews[1].State)
+			require.Equal(t, "APPROVED", f.reviews[2].State, "other label approval must stay")
+		})
+	}
+}
+
+func TestPostReviewApprovalIsIdempotentForHeadSHA(t *testing.T) {
+	f := newFakeGitHub(t)
+	a := githubActivities(t, f)
+	result := ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "clean",
+		LabelKey: "default", Label: LabelDefault, Model: "grok-4.7", ApproveOnClean: true,
+	}
+	require.NoError(t, a.postToGitHub(context.Background(), result))
+	require.Equal(t, 1, f.approvalPosts)
+	require.NoError(t, a.postToGitHub(context.Background(), result))
+	require.Equal(t, 1, f.approvalPosts, "must not submit a duplicate APPROVE for the same head SHA")
+	require.Equal(t, 0, f.dismissals)
+}
+
+func TestPostReviewPerLabelApproveOnClean(t *testing.T) {
+	f := newFakeGitHub(t)
+	a := githubActivities(t, f)
+	ctx := context.Background()
+
+	require.NoError(t, a.postToGitHub(ctx, ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "d",
+		LabelKey: "default", Label: LabelDefault, Model: "grok-4.7", ApproveOnClean: true,
+	}))
+	require.Equal(t, 1, f.approvalPosts)
+	require.Contains(t, f.lastApproval["body"], ApprovalMarker)
+
+	require.NoError(t, a.postToGitHub(ctx, ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "c",
+		LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high", ApproveOnClean: false,
+	}))
+	require.Equal(t, 1, f.approvalPosts, "claude override false must not approve")
+
+	require.NoError(t, a.postToGitHub(ctx, ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "c",
+		LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high", ApproveOnClean: true,
+	}))
+	require.Equal(t, 2, f.approvalPosts)
+	require.Contains(t, f.lastApproval["body"], ApprovalMarkerFor("claude"))
+}
+
 func runReviewer(t *testing.T, script string) error {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
