@@ -87,6 +87,10 @@ func CodeReviewWorkflow(ctx workflow.Context, initial ReviewRequest) (ReviewResu
 				return ReviewResult{}, err
 			}
 		}
+		if err := workflow.ExecuteActivity(activityCtx, activities.PrepareFollowUp, request).
+			Get(ctx, &request); err != nil {
+			return ReviewResult{}, err
+		}
 
 		status.Phase = "reviewing"
 		if err := workflow.ExecuteActivity(reviewCtx, activities.RunReviewAgent, request).

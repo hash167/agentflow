@@ -73,7 +73,7 @@ func TestPostReviewOneCommentPerLabel(t *testing.T) {
 	a := githubActivities(t, f)
 	ctx := context.Background()
 	// A pre-label AgentFlow comment exists; the default label reuses it.
-	f.comments = append(f.comments, issueComment{ID: 50, Body: ReviewMarker + "\n<!-- agentflow-head: 1111111 -->\nold"})
+	f.comments = append(f.comments, botComment(50, ReviewMarker+"\n<!-- agentflow-head: 1111111 -->\nold"))
 
 	def := ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1", Summary: "d", LabelKey: "default", Label: LabelDefault, Model: "grok-4.7"}
 	cl := ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1", Summary: "c", LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high"}
@@ -100,7 +100,7 @@ func TestPostReviewOneCommentPerLabel(t *testing.T) {
 func TestLastReviewedTargetsIgnoresPreLabelComments(t *testing.T) {
 	f := newFakeGitHub(t)
 	a := githubActivities(t, f)
-	f.comments = append(f.comments, issueComment{ID: 50, Body: ReviewMarker + "\n<!-- agentflow-head: aaaaaaa1 -->\nold"})
+	f.comments = append(f.comments, botComment(50, ReviewMarker+"\n<!-- agentflow-head: aaaaaaa1 -->\nold"))
 	pr := PRInfo{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1"}
 	targets := []ReviewTarget{
 		{PRInfo: pr, LabelKey: "default", Label: LabelDefault, Model: "grok-4.7"},
@@ -114,7 +114,7 @@ func TestLastReviewedTargetsIgnoresPreLabelComments(t *testing.T) {
 	var last map[string]Reviewed
 	require.NoError(t, v.Get(&last))
 	require.Empty(t, last, "a comment without a model marker must not dedupe a newly labelled PR")
-	require.Len(t, TargetsNeedingReview(targets, last), 2)
+	require.Len(t, TargetsNeedingReview(targets, last, 500_000), 2)
 
 	// After both labelled reviews post, both dedupe.
 	require.NoError(t, a.postToGitHub(context.Background(), ReviewResult{Repo: "o/r", PRNumber: 8, HeadSHA: "aaaaaaa1", LabelKey: "default", Model: "grok-4.7"}))
@@ -122,7 +122,7 @@ func TestLastReviewedTargetsIgnoresPreLabelComments(t *testing.T) {
 	v, err = env.ExecuteActivity(a.LastReviewedTargets, targets)
 	require.NoError(t, err)
 	require.NoError(t, v.Get(&last))
-	require.Empty(t, TargetsNeedingReview(targets, last))
+	require.Empty(t, TargetsNeedingReview(targets, last, 500_000))
 }
 
 func TestListOpenPRsReadsLabels(t *testing.T) {

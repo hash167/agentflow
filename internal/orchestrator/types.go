@@ -21,7 +21,22 @@ type ReviewRequest struct {
 	Model    string `json:"model,omitempty"`
 	// ApproveOnClean is the effective setting for this review's label rule.
 	ApproveOnClean bool `json:"approveOnClean,omitempty"`
+	// ReviewKind is "delta" for a follow-up review of PreviousHeadSHA..HeadSHA.
+	// Empty or "full" means a first review (or a fallback full-diff review).
+	ReviewKind       string          `json:"reviewKind,omitempty"`
+	PreviousHeadSHA  string          `json:"previousHeadSha,omitempty"`
+	PreviousFindings []ReviewFinding `json:"previousFindings,omitempty"`
+	DeltaDiff        string          `json:"deltaDiff,omitempty"`
 }
+
+const (
+	// ReviewKindFull is a first review, or a follow-up that fell back to the
+	// full PR diff (force-push, rebase, or compare failure).
+	ReviewKindFull = "full"
+	// ReviewKindDelta is a follow-up review of the commits since the last
+	// AgentFlow review of this PR/label.
+	ReviewKindDelta = "delta"
+)
 
 type ReviewFinding struct {
 	File     string `json:"file"`
