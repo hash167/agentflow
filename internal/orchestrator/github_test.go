@@ -24,6 +24,12 @@ func botComment(id int64, body string) issueComment {
 	return c
 }
 
+func botReview(id int64, body, sha string) PullReview {
+	r := PullReview{ID: id, Body: body, State: "APPROVED", CommitID: sha}
+	r.User.Login = fakeGitHubLogin
+	return r
+}
+
 // fakeGitHub is an in-memory issue-comments and pull-request reviews API.
 type fakeGitHub struct {
 	mu            sync.Mutex
@@ -112,6 +118,7 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		f.lastApproval = body
 		f.nextID++
 		rev := PullReview{ID: f.nextID, Body: body["body"], State: "APPROVED", CommitID: body["commit_id"]}
+		rev.User.Login = fakeGitHubLogin
 		f.reviews = append(f.reviews, rev)
 		w.WriteHeader(200)
 		_ = json.NewEncoder(w).Encode(rev)

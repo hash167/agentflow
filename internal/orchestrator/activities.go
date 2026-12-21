@@ -423,15 +423,29 @@ func (a *Activities) syncGitHubApproval(ctx context.Context, gh *GitHubClient, r
 	if err != nil {
 		return err
 	}
+	login, err := gh.authenticatedLogin(ctx)
+	if err != nil {
+		return err
+	}
 	if result.CleanForApproval() {
 		if result.HeadSHA == "" {
 			return nil
 		}
 		for _, review := range reviews {
-			if isAgentFlowApproval(review, result.LabelKey) && strings.EqualFold(review.CommitID, result.HeadSHA) {
+			if isAgentFlowApproval(review, result.LabelKey, login) && strings.EqualFold(review.CommitID, result.HeadSHA) {
 				log.Printf("[orchestrator] approval already present: %s#%d [%s] %s", result.Repo, result.PRNumber, result.LabelKey, shortSHA(result.HeadSHA))
 				return nil
 			}
+		}
+		stale := fmt.Sprintf("AgentFlow reviewed a newer commit `%s`.", shortSHA(result.HeadSHA))
+		for _, review := range reviews {
+			if !isAgentFlowApproval(review, result.LabelKey, login) || strings.EqualFold(review.CommitID, result.HeadSHA) {
+				continue
+			}
+			if err := gh.DismissPRReview(ctx, result.Repo, result.PRNumber, review.ID, stale); err != nil {
+				return err
+			}
+			log.Printf("[orchestrator] dismissed stale approval %d on %s#%d [%s]", review.ID, result.Repo, result.PRNumber, result.LabelKey)
 		}
 		if err := gh.SubmitPRApproval(ctx, result.Repo, result.PRNumber, result.HeadSHA, formatApprovalBody(result)); err != nil {
 			return err
@@ -445,7 +459,7 @@ func (a *Activities) syncGitHubApproval(ctx context.Context, gh *GitHubClient, r
 	}
 	message := fmt.Sprintf("AgentFlow review of commit `%s` %s.", shortSHA(result.HeadSHA), reason)
 	for _, review := range reviews {
-		if !isAgentFlowApproval(review, result.LabelKey) {
+		if !isAgentFlowApproval(review, result.LabelKey, login) {
 			continue
 		}
 		if err := gh.DismissPRReview(ctx, result.Repo, result.PRNumber, review.ID, message); err != nil {

@@ -474,6 +474,9 @@ type PullReview struct {
 	Body     string `json:"body"`
 	State    string `json:"state"`
 	CommitID string `json:"commit_id"`
+	User     struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 // ListPRReviews returns every review on a pull request.
@@ -531,8 +534,10 @@ func formatApprovalBody(result ReviewResult) string {
 	return b.String()
 }
 
-func isAgentFlowApproval(review PullReview, labelKey string) bool {
-	return strings.EqualFold(review.State, "APPROVED") && strings.Contains(review.Body, ApprovalMarkerFor(labelKey))
+func isAgentFlowApproval(review PullReview, labelKey, login string) bool {
+	return strings.EqualFold(review.State, "APPROVED") &&
+		login != "" && strings.EqualFold(review.User.Login, login) &&
+		strings.Contains(review.Body, ApprovalMarkerFor(labelKey))
 }
 
 func formatComment(result ReviewResult) string {

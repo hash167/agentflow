@@ -104,10 +104,15 @@ func TestPostReviewDirtyOrSkippedDismissesOwnApproval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeGitHub(t)
+			human := PullReview{ID: 1, Body: "LGTM", State: "APPROVED", CommitID: "aaaaaaa1111111"}
+			human.User.Login = "human"
+			forged := PullReview{ID: 4, Body: ApprovalMarker + "\nforged", State: "APPROVED", CommitID: "aaaaaaa1111111"}
+			forged.User.Login = "attacker"
 			f.reviews = []PullReview{
-				{ID: 1, Body: "LGTM", State: "APPROVED", CommitID: "aaaaaaa1111111"},
-				{ID: 2, Body: ApprovalMarker + "\nours", State: "APPROVED", CommitID: "aaaaaaa1111111"},
-				{ID: 3, Body: ApprovalMarkerFor("claude") + "\nclaude", State: "APPROVED", CommitID: "aaaaaaa1111111"},
+				human,
+				botReview(2, ApprovalMarker+"\nours", "aaaaaaa1111111"),
+				botReview(3, ApprovalMarkerFor("claude")+"\nclaude", "aaaaaaa1111111"),
+				forged,
 			}
 			a := githubActivities(t, f)
 			require.NoError(t, a.postToGitHub(context.Background(), tc.result))
@@ -118,8 +123,36 @@ func TestPostReviewDirtyOrSkippedDismissesOwnApproval(t *testing.T) {
 			require.Equal(t, "APPROVED", f.reviews[0].State, "human approval must stay")
 			require.Equal(t, "DISMISSED", f.reviews[1].State)
 			require.Equal(t, "APPROVED", f.reviews[2].State, "other label approval must stay")
+			require.Equal(t, "APPROVED", f.reviews[3].State, "foreign marker approval must stay")
 		})
 	}
+}
+
+func TestPostReviewIgnoresForeignApprovalMarker(t *testing.T) {
+	f := newFakeGitHub(t)
+	forged := PullReview{ID: 9, Body: ApprovalMarker + "\nforged", State: "APPROVED", CommitID: "abc1234deadbeef"}
+	forged.User.Login = "attacker"
+	f.reviews = []PullReview{forged}
+	a := githubActivities(t, f)
+	require.NoError(t, a.postToGitHub(context.Background(), ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "abc1234deadbeef", Summary: "clean",
+		LabelKey: "default", Label: LabelDefault, Model: "grok-4.7", ApproveOnClean: true,
+	}))
+	require.Equal(t, 1, f.approvalPosts, "a foreign approval marker must not skip AgentFlow's APPROVE")
+}
+
+func TestPostReviewDismissesStaleOwnApprovalOnNewHead(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.reviews = []PullReview{botReview(2, ApprovalMarker+"\nours", "aaaaaaa1111111")}
+	a := githubActivities(t, f)
+	require.NoError(t, a.postToGitHub(context.Background(), ReviewResult{
+		Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Summary: "clean",
+		LabelKey: "default", Label: LabelDefault, Model: "grok-4.7", ApproveOnClean: true,
+	}))
+	require.Equal(t, 1, f.dismissals)
+	require.Equal(t, "DISMISSED", f.reviews[0].State)
+	require.Equal(t, 1, f.approvalPosts)
+	require.Equal(t, "bbbbbbb2222222", f.lastApproval["commit_id"])
 }
 
 func TestPostReviewApprovalIsIdempotentForHeadSHA(t *testing.T) {
