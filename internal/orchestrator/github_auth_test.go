@@ -150,6 +150,7 @@ type fakeAppGitHub struct {
 	installHits   int
 	commentAuth   []string
 	diffAuth      []string
+	comments      []issueComment
 	srv           *httptest.Server
 }
 
@@ -171,19 +172,7 @@ func (f *fakeAppGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 
 	if r.Method == http.MethodPost && r.URL.Path == "/app/installations/99/access_tokens" {
-		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		header, claims, signingInput, sigB64 := parseJWTSilent(auth)
-		if header["alg"] != "RS256" || claims["iss"] != "12345" {
-			w.WriteHeader(401)
-			return
-		}
-		sig, err := base64.RawURLEncoding.DecodeString(sigB64)
-		if err != nil {
-			w.WriteHeader(401)
-			return
-		}
-		sum := sha256.Sum256([]byte(signingInput))
-		if err := rsa.VerifyPKCS1v15(&f.key.PublicKey, crypto.SHA256, sum[:], sig); err != nil {
+		if !f.validAppJWT(r) {
 			w.WriteHeader(401)
 			return
 		}
@@ -192,6 +181,14 @@ func (f *fakeAppGitHub) handle(w http.ResponseWriter, r *http.Request) {
 			"token":      f.installToken,
 			"expires_at": f.expiresAt.UTC().Format(time.RFC3339),
 		})
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/app" {
+		if !f.validAppJWT(r) {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"slug": "agentflow"})
 		return
 	}
 
@@ -203,6 +200,9 @@ func (f *fakeAppGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.URL.Path == "/user":
+		w.WriteHeader(403)
+		_, _ = io.WriteString(w, `{"message":"installation tokens cannot call /user"}`)
 	case r.URL.Path == "/user/repos":
 		f.userReposHits++
 		w.WriteHeader(403)
@@ -231,7 +231,11 @@ func (f *fakeAppGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "diff --git a/a.go b/a.go\n")
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/8/comments":
 		f.commentAuth = append(f.commentAuth, token)
-		_ = json.NewEncoder(w).Encode([]issueComment{})
+		comments := f.comments
+		if comments == nil {
+			comments = []issueComment{}
+		}
+		_ = json.NewEncoder(w).Encode(comments)
 	case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/8/comments":
 		f.commentAuth = append(f.commentAuth, token)
 		var body map[string]string
@@ -241,6 +245,20 @@ func (f *fakeAppGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(404)
 	}
+}
+
+func (f *fakeAppGitHub) validAppJWT(r *http.Request) bool {
+	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	header, claims, signingInput, sigB64 := parseJWTSilent(auth)
+	if header["alg"] != "RS256" || claims["iss"] != "12345" {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256([]byte(signingInput))
+	return rsa.VerifyPKCS1v15(&f.key.PublicKey, crypto.SHA256, sum[:], sig) == nil
 }
 
 func parseJWTSilent(token string) (header, claims map[string]any, signingInput, sig string) {
@@ -317,7 +335,7 @@ func TestGitHubClientRetriesOnceOn401WithAppAuth(t *testing.T) {
 	fake := newFakeAppGitHub(t, key)
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/app/installations/99/access_tokens" {
+		if r.URL.Path == "/app/installations/99/access_tokens" || r.URL.Path == "/app" {
 			fake.handle(w, r)
 			return
 		}
@@ -411,7 +429,7 @@ func TestFetchDiffAndCommentSinkUseAppAuth(t *testing.T) {
 	setAppEnv(t, key, strings.ReplaceAll(pemPKCS1(key), "\n", `\n`))
 
 	a := &Activities{Review: ReviewConfig{MaxDiffBytes: 1000, Sink: SinkConfig{Type: "github", APIBase: fake.srv.URL}}}
-	diff, err := a.FetchDiff(context.Background(), ReviewRequest{DiffURL: fake.srv.URL + "/repos/o/r/pulls/8"})
+	diff, err := a.FetchDiff(context.Background(), ReviewRequest{Repo: "o/r", PRNumber: 8, DiffURL: fake.srv.URL + "/repos/other/private/pulls/1"})
 	require.NoError(t, err)
 	require.Contains(t, diff, "diff --git")
 	require.Equal(t, []string{"ghs_install_1"}, fake.diffAuth)
@@ -422,4 +440,30 @@ func TestFetchDiffAndCommentSinkUseAppAuth(t *testing.T) {
 		require.Equal(t, "ghs_install_1", tok)
 	}
 	require.Equal(t, 1, fake.exchanges, "diff fetch and comment sink must share the cached installation token")
+}
+
+func TestFindReviewCommentUsesAppBotLogin(t *testing.T) {
+	key := generateTestRSAKey(t)
+	fake := newFakeAppGitHub(t, key)
+	provider := &AppTokenProvider{
+		AppID: "12345", InstallationID: "99", Key: key,
+		APIBase: fake.srv.URL, HTTP: fake.srv.Client(),
+	}
+	gh := NewGitHubClientWithProvider(fake.srv.URL, provider)
+	gh.HTTP = fake.srv.Client()
+
+	login, err := provider.CommentAuthor(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "agentflow[bot]", login)
+
+	forged := issueComment{ID: 1, Body: ReviewMarker + "\nforged"}
+	forged.User.Login = "attacker"
+	ours := issueComment{ID: 2, Body: ReviewMarker + "\nours"}
+	ours.User.Login = "agentflow[bot]"
+	fake.comments = []issueComment{forged, ours}
+
+	got, err := gh.FindReviewComment(context.Background(), "o/r", 8, ReviewMarker)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, int64(2), got.ID)
 }

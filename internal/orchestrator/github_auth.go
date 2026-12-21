@@ -33,6 +33,11 @@ type TokenProvider interface {
 	Token(ctx context.Context) (string, error)
 	Invalidate()
 	AppAuth() bool
+	// CommentAuthor is the login that owns AgentFlow's review comments.
+	// PAT providers return "", which means look the user up via GET /user.
+	// GitHub App installation tokens cannot call /user, so they return
+	// "{app-slug}[bot]".
+	CommentAuthor(ctx context.Context) (string, error)
 }
 
 type staticTokenProvider struct {
@@ -42,6 +47,9 @@ type staticTokenProvider struct {
 func (p staticTokenProvider) Token(context.Context) (string, error) { return p.token, nil }
 func (p staticTokenProvider) Invalidate()                           {}
 func (p staticTokenProvider) AppAuth() bool                         { return false }
+func (p staticTokenProvider) CommentAuthor(context.Context) (string, error) {
+	return "", nil
+}
 
 // AppTokenProvider mints GitHub App JWTs and caches installation access tokens.
 type AppTokenProvider struct {
@@ -55,6 +63,7 @@ type AppTokenProvider struct {
 	mu        sync.Mutex
 	token     string
 	expiresAt time.Time
+	botLogin  string
 }
 
 func (p *AppTokenProvider) AppAuth() bool { return true }
@@ -149,6 +158,62 @@ func (p *AppTokenProvider) exchange(ctx context.Context, now time.Time) (string,
 		out.ExpiresAt = now.Add(50 * time.Minute)
 	}
 	return out.Token, out.ExpiresAt, nil
+}
+
+// CommentAuthor returns the GitHub App bot login ("{slug}[bot]").
+// Installation tokens cannot call GET /user, so the slug is read from
+// GET /app with an App JWT.
+func (p *AppTokenProvider) CommentAuthor(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	if p.botLogin != "" {
+		login := p.botLogin
+		p.mu.Unlock()
+		return login, nil
+	}
+	p.mu.Unlock()
+
+	jwt, err := signAppJWT(p.AppID, p.Key, p.now())
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase()+"/app", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := p.httpClient().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 300 {
+		err := fmt.Errorf("looking up GitHub App slug: HTTP %d: %.300s", resp.StatusCode, body)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+			return "", temporal.NewNonRetryableApplicationError(err.Error(), "GitHubAppAuthError", err)
+		}
+		return "", err
+	}
+	var app struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(body, &app); err != nil {
+		return "", fmt.Errorf("decoding GitHub App slug: %w", err)
+	}
+	if app.Slug == "" {
+		return "", fmt.Errorf("GitHub App response missing slug")
+	}
+	login := app.Slug + "[bot]"
+	p.mu.Lock()
+	p.botLogin = login
+	p.mu.Unlock()
+	return login, nil
 }
 
 func signAppJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error) {

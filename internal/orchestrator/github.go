@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -20,6 +22,13 @@ import (
 const ReviewMarker = "<!-- agentflow-review -->"
 
 var headMarkerRe = regexp.MustCompile(`<!-- agentflow-head: ([0-9a-fA-F]{7,40}) -->`)
+
+var findingsMarkerRe = regexp.MustCompile(`(?s)<!-- agentflow-findings: (.*?) -->`)
+
+// findingLineRe matches the human-readable bullets written by formatComment:
+//
+//   - **warning** `file.go:12` — message
+var findingLineRe = regexp.MustCompile(`(?m)^- \*\*(error|warning|info)\*\* ` + "`" + `([^` + "`" + `]+)` + "`" + ` — (.*)$`)
 
 // GitHubError is an HTTP error from the GitHub API.
 type GitHubError struct {
@@ -63,8 +72,16 @@ type GitHubClient struct {
 
 	mu    sync.Mutex
 	etags map[string]cachedResponse
+	login string
 	// RateRemaining is the last seen X-RateLimit-Remaining (-1 if unknown).
 	RateRemaining int
+}
+
+// Remaining returns the last seen GitHub rate-limit remainder.
+func (c *GitHubClient) Remaining() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.RateRemaining
 }
 
 type cachedResponse struct {
@@ -255,17 +272,90 @@ type issueComment struct {
 	ID      int64  `json:"id"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
+	User    struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+func (c *GitHubClient) authenticatedLogin(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.login != "" {
+		login := c.login
+		c.mu.Unlock()
+		return login, nil
+	}
+	c.mu.Unlock()
+	if c.Tokens != nil {
+		login, err := c.Tokens.CommentAuthor(ctx)
+		if err != nil {
+			return "", err
+		}
+		if login != "" {
+			c.mu.Lock()
+			c.login = login
+			c.mu.Unlock()
+			return login, nil
+		}
+	}
+	data, _, err := c.do(ctx, http.MethodGet, "/user", "", nil, "get authenticated user")
+	if err != nil {
+		return "", err
+	}
+	var user struct {
+		Login string `json:"login"`
+	}
+	if err := json.Unmarshal(data, &user); err != nil {
+		return "", fmt.Errorf("github get authenticated user: decoding: %w", err)
+	}
+	if user.Login == "" {
+		return "", fmt.Errorf("github get authenticated user: empty login")
+	}
+	c.mu.Lock()
+	c.login = user.Login
+	c.mu.Unlock()
+	return user.Login, nil
+}
+
+// GetPull fetches one pull request. The state is "open" or "closed".
+func (c *GitHubClient) GetPull(ctx context.Context, repo string, pr int) (PRInfo, string, error) {
+	data, _, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repo, pr), "", nil, "get pull")
+	if err != nil {
+		return PRInfo{}, "", err
+	}
+	var detail ghPull
+	if err := json.Unmarshal(data, &detail); err != nil {
+		return PRInfo{}, "", fmt.Errorf("github get pull: decoding: %w", err)
+	}
+	labels := make([]string, 0, len(detail.Labels))
+	for _, label := range detail.Labels {
+		labels = append(labels, label.Name)
+	}
+	var state struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(data, &state)
+	info := PRInfo{Repo: repo, PRNumber: detail.Number, Title: detail.Title, HeadSHA: detail.Head.SHA, Draft: detail.Draft, Labels: labels}
+	if info.PRNumber == 0 {
+		info.PRNumber = pr
+	}
+	return info, state.State, nil
 }
 
 // FindReviewComment returns the comment carrying marker on a PR, if any.
+// Only comments authored by the authenticated token user are trusted, so a
+// third party cannot plant a marker that skips reviews or hijacks PATCH.
 // Markers end in " -->", so the default marker never matches a keyed one.
 func (c *GitHubClient) FindReviewComment(ctx context.Context, repo string, pr int, marker string) (*issueComment, error) {
+	login, err := c.authenticatedLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
 	comments, err := getAll[issueComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", repo, pr), "list comments")
 	if err != nil {
 		return nil, err
 	}
 	for i := range comments {
-		if strings.Contains(comments[i].Body, marker) {
+		if strings.EqualFold(comments[i].User.Login, login) && strings.Contains(comments[i].Body, marker) {
 			return &comments[i], nil
 		}
 	}
@@ -303,6 +393,81 @@ func HeadSHAFromComment(body string) string {
 	return ""
 }
 
+// FindingsFromComment extracts the previous review findings from a marker
+// comment. It prefers the machine-readable agentflow-findings marker and
+// falls back to the human-readable bullets for comments posted before that
+// marker existed.
+func FindingsFromComment(body string) []ReviewFinding {
+	if m := findingsMarkerRe.FindStringSubmatch(body); m != nil {
+		var findings []ReviewFinding
+		if err := json.Unmarshal([]byte(m[1]), &findings); err == nil {
+			if findings == nil {
+				return []ReviewFinding{}
+			}
+			return findings
+		}
+	}
+	return parseFindingBullets(body)
+}
+
+func parseFindingBullets(body string) []ReviewFinding {
+	matches := findingLineRe.FindAllStringSubmatch(body, -1)
+	out := make([]ReviewFinding, 0, len(matches))
+	for _, m := range matches {
+		finding := ReviewFinding{Severity: m[1], Message: strings.TrimSpace(m[3])}
+		location := m[2]
+		if i := strings.LastIndex(location, ":"); i > 0 {
+			if line, err := strconv.Atoi(location[i+1:]); err == nil && line >= 0 {
+				finding.File = location[:i]
+				finding.Line = line
+				out = append(out, finding)
+				continue
+			}
+		}
+		finding.File = location
+		out = append(out, finding)
+	}
+	return out
+}
+
+// CompareStatus is the GitHub compare API status for base...head.
+type CompareStatus struct {
+	Status   string `json:"status"` // ahead, behind, diverged, identical
+	AheadBy  int    `json:"ahead_by"`
+	BehindBy int    `json:"behind_by"`
+}
+
+// Ancestor reports whether base is an ancestor of head (fast-forward).
+func (s CompareStatus) Ancestor() bool {
+	return s.Status == "ahead" || s.Status == "identical"
+}
+
+func comparePath(repo, base, head string) string {
+	return fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head))
+}
+
+// CompareCommits returns the compare status of base...head.
+func (c *GitHubClient) CompareCommits(ctx context.Context, repo, base, head string) (CompareStatus, error) {
+	data, _, err := c.do(ctx, http.MethodGet, comparePath(repo, base, head), "application/vnd.github+json", nil, "compare commits")
+	if err != nil {
+		return CompareStatus{}, err
+	}
+	var status CompareStatus
+	if err := json.Unmarshal(data, &status); err != nil {
+		return CompareStatus{}, fmt.Errorf("github compare commits: decoding: %w", err)
+	}
+	return status, nil
+}
+
+// CompareDiff returns the unified diff of base...head.
+func (c *GitHubClient) CompareDiff(ctx context.Context, repo, base, head string) (string, error) {
+	data, _, err := c.do(ctx, http.MethodGet, comparePath(repo, base, head), "application/vnd.github.diff", nil, "compare diff")
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
 func formatComment(result ReviewResult) string {
 	var b strings.Builder
 	b.WriteString(MarkerFor(result.LabelKey) + "\n")
@@ -338,6 +503,17 @@ func formatComment(result ReviewResult) string {
 	}
 	if len(result.Findings) == 0 && result.Skipped == "" {
 		b.WriteString("\nNo findings.")
+	}
+	if result.Skipped == "" {
+		findings := result.Findings
+		if findings == nil {
+			findings = []ReviewFinding{}
+		}
+		if raw, err := json.Marshal(findings); err == nil {
+			// Keep the HTML comment intact if a message contains "--".
+			encoded := strings.ReplaceAll(string(raw), "--", `\u002d\u002d`)
+			fmt.Fprintf(&b, "\n<!-- agentflow-findings: %s -->", encoded)
+		}
 	}
 	b.WriteString("\n\n<sub>Updated in place by AgentFlow on each new push.</sub>\n")
 	return b.String()

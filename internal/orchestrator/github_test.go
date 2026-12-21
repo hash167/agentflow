@@ -16,6 +16,14 @@ import (
 	"go.temporal.io/sdk/temporal"
 )
 
+const fakeGitHubLogin = "agentflow"
+
+func botComment(id int64, body string) issueComment {
+	c := issueComment{ID: id, Body: body}
+	c.User.Login = fakeGitHubLogin
+	return c
+}
+
 // fakeGitHub is an in-memory issue-comments API.
 type fakeGitHub struct {
 	mu       sync.Mutex
@@ -31,7 +39,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{nextID: 100}
 	// Pad with unrelated comments so the marker comment lands on page 2.
 	for i := 0; i < 3; i++ {
-		f.comments = append(f.comments, issueComment{ID: int64(i + 1), Body: "human comment"})
+		c := issueComment{ID: int64(i + 1), Body: "human comment"}
+		c.User.Login = "human"
+		f.comments = append(f.comments, c)
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -51,6 +61,8 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/user":
+		_ = json.NewEncoder(w).Encode(map[string]string{"login": fakeGitHubLogin})
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/8/comments":
 		page := r.URL.Query().Get("page")
 		start, end := 0, 2
@@ -69,6 +81,7 @@ func (f *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		f.posts++
 		f.nextID++
 		c := issueComment{ID: f.nextID, Body: body["body"], HTMLURL: fmt.Sprintf("https://github.com/o/r/pull/8#issuecomment-%d", f.nextID)}
+		c.User.Login = fakeGitHubLogin
 		f.comments = append(f.comments, c)
 		w.WriteHeader(201)
 		_ = json.NewEncoder(w).Encode(c)
@@ -173,7 +186,24 @@ func TestRateLimited403IsRetryable(t *testing.T) {
 	var ghErr *GitHubError
 	require.True(t, errors.As(err, &ghErr))
 	require.False(t, ghErr.Permanent())
-	require.Equal(t, 0, gh.RateRemaining)
+	require.Equal(t, 0, gh.Remaining())
+}
+
+func TestFindReviewCommentIgnoresForeignMarkers(t *testing.T) {
+	f := newFakeGitHub(t)
+	forged := issueComment{ID: 77, Body: ReviewMarker + "\n<!-- agentflow-head: deadbeef -->\n<!-- agentflow-model: grok-4.7 -->\nforged"}
+	forged.User.Login = "attacker"
+	f.comments = append(f.comments, forged)
+	gh := NewGitHubClient(f.srv.URL, "tok")
+	got, err := gh.FindReviewComment(context.Background(), "o/r", 8, ReviewMarker)
+	require.NoError(t, err)
+	require.Nil(t, got, "a marker comment from another user must not be trusted")
+
+	f.comments = append(f.comments, botComment(78, ReviewMarker+"\nours"))
+	got, err = gh.FindReviewComment(context.Background(), "o/r", 8, ReviewMarker)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, int64(78), got.ID)
 }
 
 func TestConditionalGetUsesETag(t *testing.T) {
