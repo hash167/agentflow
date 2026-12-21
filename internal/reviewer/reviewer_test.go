@@ -46,11 +46,13 @@ func TestExtractVerdictSkipsUnbalancedBrace(t *testing.T) {
 func TestIsolatedEnvDropsOrchestratorSecrets(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "gh-secret")
 	t.Setenv("WEBHOOK_TOKEN", "wh-secret")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", "app-secret")
 	t.Setenv("CURSOR_API_KEY", "cursor-key")
 	env := IsolatedEnv("CURSOR_REVIEW_MODEL=grok-4.7")
 	joined := strings.Join(env, "\n")
 	require.NotContains(t, joined, "GITHUB_TOKEN=")
 	require.NotContains(t, joined, "WEBHOOK_TOKEN=")
+	require.NotContains(t, joined, "GITHUB_APP_PRIVATE_KEY=")
 	require.Contains(t, joined, "CURSOR_API_KEY=cursor-key")
 	require.Contains(t, joined, "CURSOR_REVIEW_MODEL=grok-4.7")
 }

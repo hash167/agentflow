@@ -138,6 +138,7 @@ func TestListOpenPRsReadsLabels(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	clearGitHubAppEnv(t)
 	t.Setenv("GITHUB_TOKEN", "tok")
 	a := &Activities{
 		Review: ReviewConfig{Sink: SinkConfig{Type: "github", APIBase: srv.URL}, Labels: testRules},

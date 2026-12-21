@@ -39,18 +39,36 @@ type Activities struct {
 
 	ghOnce sync.Mutex
 	gh     *GitHubClient
+	auth   TokenProvider
+}
+
+func (a *Activities) tokenProvider() (TokenProvider, error) {
+	a.ghOnce.Lock()
+	defer a.ghOnce.Unlock()
+	if a.auth != nil {
+		return a.auth, nil
+	}
+	provider, err := githubAuthFromEnv(a.apiBase())
+	if err != nil {
+		return nil, err
+	}
+	a.auth = provider
+	return provider, nil
 }
 
 // github returns a shared client (shared so ETags persist across poll runs).
 func (a *Activities) github() (*GitHubClient, error) {
-	token, err := githubTokenFromEnv()
-	if err != nil {
-		return nil, err
-	}
 	a.ghOnce.Lock()
 	defer a.ghOnce.Unlock()
-	if a.gh == nil || a.gh.Token != token {
-		a.gh = NewGitHubClient(a.Review.Sink.APIBase, token)
+	if a.auth == nil {
+		provider, err := githubAuthFromEnv(a.apiBase())
+		if err != nil {
+			return nil, err
+		}
+		a.auth = provider
+	}
+	if a.gh == nil {
+		a.gh = NewGitHubClientWithProvider(a.Review.Sink.APIBase, a.auth)
 	}
 	return a.gh, nil
 }
@@ -60,6 +78,19 @@ func (a *Activities) apiBase() string {
 		return strings.TrimRight(a.Review.Sink.APIBase, "/")
 	}
 	return "https://api.github.com"
+}
+
+func (a *Activities) authorizeGitHubRequest(ctx context.Context, req *http.Request) error {
+	provider, err := a.tokenProvider()
+	if err != nil {
+		return err
+	}
+	token, err := provider.Token(ctx)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	return nil
 }
 
 func (a *Activities) canonicalGitHubDiffURL(repo string, pr int) string {
@@ -104,14 +135,35 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (stri
 	}
 	// GitHub API PR URLs need the token and the diff media type.
 	if attachToken {
-		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		if err := a.authorizeGitHubRequest(ctx, req); err != nil {
+			return "", err
 		}
 		req.Header.Set("Accept", "application/vnd.github.diff")
 	}
 	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err
+	}
+	if attachToken && response.StatusCode == http.StatusUnauthorized {
+		response.Body.Close()
+		if provider, perr := a.tokenProvider(); perr == nil && provider.AppAuth() {
+			provider.Invalidate()
+			retry, rerr := http.NewRequestWithContext(ctx, http.MethodGet, diffURL, nil)
+			if rerr != nil {
+				return "", rerr
+			}
+			if err := a.authorizeGitHubRequest(ctx, retry); err != nil {
+				return "", err
+			}
+			retry.Header.Set("Accept", "application/vnd.github.diff")
+			response, err = http.DefaultClient.Do(retry)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			err := fmt.Errorf("fetching diff from %s: HTTP %d", diffURL, http.StatusUnauthorized)
+			return "", temporal.NewNonRetryableApplicationError(err.Error(), "DiffFetchPermanent", nil)
+		}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {

@@ -203,7 +203,9 @@ type ghPull struct {
 }
 
 // ListOpenPRs lists open PRs in the owner's non-archived repos visible to
-// GITHUB_TOKEN, filtered by the allow/deny lists and the draft setting.
+// the configured GitHub credentials, filtered by the allow/deny lists and
+// the draft setting. Installation tokens cannot call /user/repos, so App
+// auth lists GET /installation/repositories instead.
 func (a *Activities) ListOpenPRs(ctx context.Context) (ListOpenPRsResult, error) {
 	gh, err := a.github()
 	if err != nil {
@@ -214,7 +216,7 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (ListOpenPRsResult, error)
 	if minRemaining <= 0 {
 		minRemaining = 100
 	}
-	repos, err := getAll[ghRepo](ctx, gh, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=full_name", "list repos")
+	repos, err := listVisibleRepos(ctx, gh)
 	if err != nil {
 		return ListOpenPRsResult{}, asTemporalError(err)
 	}
