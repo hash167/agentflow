@@ -177,11 +177,15 @@ func budgetSkipLimit(text string) int {
 }
 
 type reviewerInput struct {
-	Repo     string `json:"repo"`
-	PRNumber int    `json:"prNumber"`
-	Title    string `json:"title"`
-	Diff     string `json:"diff"`
-	Model    string `json:"model,omitempty"`
+	Repo             string          `json:"repo"`
+	PRNumber         int             `json:"prNumber"`
+	Title            string          `json:"title"`
+	Diff             string          `json:"diff"`
+	Model            string          `json:"model,omitempty"`
+	ReviewKind       string          `json:"reviewKind,omitempty"`
+	PreviousHeadSHA  string          `json:"previousHeadSha,omitempty"`
+	PreviousFindings []ReviewFinding `json:"previousFindings,omitempty"`
+	FullDiff         string          `json:"fullDiff,omitempty"`
 }
 
 // RunReviewAgent executes the configured reviewer command (the headless agent
@@ -197,12 +201,16 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		Model:    request.Model,
 	}
 
-	if reason := diffOverBudget(request.Diff, a.Review.MaxDiffBytes); reason != "" {
+	reviewDiff := request.Diff
+	if request.ReviewKind == ReviewKindDelta {
+		reviewDiff = request.DeltaDiff
+	}
+	if reason := diffOverBudget(reviewDiff, a.Review.MaxDiffBytes); reason != "" {
 		result.Skipped = reason
 		result.Summary = "Review skipped: " + result.Skipped
 		return result, nil
 	}
-	if strings.TrimSpace(request.Diff) == "" {
+	if strings.TrimSpace(reviewDiff) == "" && request.ReviewKind != ReviewKindDelta {
 		result.Skipped = "empty diff"
 		result.Summary = "Review skipped: empty diff"
 		return result, nil
@@ -225,13 +233,25 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		}
 	}()
 
-	input, err := json.Marshal(reviewerInput{
+	payload := reviewerInput{
 		Repo:     request.Repo,
 		PRNumber: request.PRNumber,
 		Title:    request.Title,
 		Diff:     request.Diff,
 		Model:    request.Model,
-	})
+	}
+	if request.ReviewKind == ReviewKindDelta {
+		payload.Diff = request.DeltaDiff
+		payload.ReviewKind = ReviewKindDelta
+		payload.PreviousHeadSHA = request.PreviousHeadSHA
+		payload.PreviousFindings = request.PreviousFindings
+		// The full diff is optional context. Drop it when it is over budget so
+		// a follow-up cannot smuggle a truncated or oversized body to the reviewer.
+		if diffOverBudget(request.Diff, a.Review.MaxDiffBytes) == "" {
+			payload.FullDiff = request.Diff
+		}
+	}
+	input, err := json.Marshal(payload)
 	if err != nil {
 		return result, err
 	}

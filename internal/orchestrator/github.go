@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -20,6 +22,13 @@ import (
 const ReviewMarker = "<!-- agentflow-review -->"
 
 var headMarkerRe = regexp.MustCompile(`<!-- agentflow-head: ([0-9a-fA-F]{7,40}) -->`)
+
+var findingsMarkerRe = regexp.MustCompile(`(?s)<!-- agentflow-findings: (.*?) -->`)
+
+// findingLineRe matches the human-readable bullets written by formatComment:
+//
+//   - **warning** `file.go:12` — message
+var findingLineRe = regexp.MustCompile(`(?m)^- \*\*(error|warning|info)\*\* ` + "`" + `([^` + "`" + `]+)` + "`" + ` — (.*)$`)
 
 // GitHubError is an HTTP error from the GitHub API.
 type GitHubError struct {
@@ -311,6 +320,81 @@ func HeadSHAFromComment(body string) string {
 	return ""
 }
 
+// FindingsFromComment extracts the previous review findings from a marker
+// comment. It prefers the machine-readable agentflow-findings marker and
+// falls back to the human-readable bullets for comments posted before that
+// marker existed.
+func FindingsFromComment(body string) []ReviewFinding {
+	if m := findingsMarkerRe.FindStringSubmatch(body); m != nil {
+		var findings []ReviewFinding
+		if err := json.Unmarshal([]byte(m[1]), &findings); err == nil {
+			if findings == nil {
+				return []ReviewFinding{}
+			}
+			return findings
+		}
+	}
+	return parseFindingBullets(body)
+}
+
+func parseFindingBullets(body string) []ReviewFinding {
+	matches := findingLineRe.FindAllStringSubmatch(body, -1)
+	out := make([]ReviewFinding, 0, len(matches))
+	for _, m := range matches {
+		finding := ReviewFinding{Severity: m[1], Message: strings.TrimSpace(m[3])}
+		location := m[2]
+		if i := strings.LastIndex(location, ":"); i > 0 {
+			if line, err := strconv.Atoi(location[i+1:]); err == nil && line >= 0 {
+				finding.File = location[:i]
+				finding.Line = line
+				out = append(out, finding)
+				continue
+			}
+		}
+		finding.File = location
+		out = append(out, finding)
+	}
+	return out
+}
+
+// CompareStatus is the GitHub compare API status for base...head.
+type CompareStatus struct {
+	Status   string `json:"status"` // ahead, behind, diverged, identical
+	AheadBy  int    `json:"ahead_by"`
+	BehindBy int    `json:"behind_by"`
+}
+
+// Ancestor reports whether base is an ancestor of head (fast-forward).
+func (s CompareStatus) Ancestor() bool {
+	return s.Status == "ahead" || s.Status == "identical"
+}
+
+func comparePath(repo, base, head string) string {
+	return fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head))
+}
+
+// CompareCommits returns the compare status of base...head.
+func (c *GitHubClient) CompareCommits(ctx context.Context, repo, base, head string) (CompareStatus, error) {
+	data, _, err := c.do(ctx, http.MethodGet, comparePath(repo, base, head), "application/vnd.github+json", nil, "compare commits")
+	if err != nil {
+		return CompareStatus{}, err
+	}
+	var status CompareStatus
+	if err := json.Unmarshal(data, &status); err != nil {
+		return CompareStatus{}, fmt.Errorf("github compare commits: decoding: %w", err)
+	}
+	return status, nil
+}
+
+// CompareDiff returns the unified diff of base...head.
+func (c *GitHubClient) CompareDiff(ctx context.Context, repo, base, head string) (string, error) {
+	data, _, err := c.do(ctx, http.MethodGet, comparePath(repo, base, head), "application/vnd.github.diff", nil, "compare diff")
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
 func formatComment(result ReviewResult) string {
 	var b strings.Builder
 	b.WriteString(MarkerFor(result.LabelKey) + "\n")
@@ -346,6 +430,17 @@ func formatComment(result ReviewResult) string {
 	}
 	if len(result.Findings) == 0 && result.Skipped == "" {
 		b.WriteString("\nNo findings.")
+	}
+	if result.Skipped == "" {
+		findings := result.Findings
+		if findings == nil {
+			findings = []ReviewFinding{}
+		}
+		if raw, err := json.Marshal(findings); err == nil {
+			// Keep the HTML comment intact if a message contains "--".
+			encoded := strings.ReplaceAll(string(raw), "--", `\u002d\u002d`)
+			fmt.Fprintf(&b, "\n<!-- agentflow-findings: %s -->", encoded)
+		}
 	}
 	b.WriteString("\n\n<sub>Updated in place by AgentFlow on each new push.</sub>\n")
 	return b.String()

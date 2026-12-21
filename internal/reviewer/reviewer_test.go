@@ -166,6 +166,50 @@ func TestRunBadInputExits2(t *testing.T) {
 	require.Equal(t, ExitBadInput, code)
 }
 
+func TestRunFollowUpAllowsEmptyDelta(t *testing.T) {
+	bin, record := fakeAgent(t, `{"type":"result","subtype":"success","is_error":false,"result":"`+"```json\\n{\\\"summary\\\":\\\"checked\\\",\\\"findings\\\":[]}\\n```"+`"}`, 0)
+	input := `{"repo":"o/r","prNumber":1,"title":"t","diff":"","reviewKind":"delta","previousHeadSha":"aaaaaaa1111111","previousFindings":[{"file":"a.go","line":1,"severity":"error","message":"bug"}],"fullDiff":"+++ b/a.go\n"}`
+	code, stdout, stderr := runWith(t, bin, input)
+	require.Equal(t, ExitOK, code, stderr)
+	require.JSONEq(t, `{"summary":"checked","findings":[]}`, stdout)
+	rec, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.Contains(t, string(rec), "follow-up review")
+	require.Contains(t, string(rec), "delta.diff")
+}
+
+func TestPromptFirstReviewUsesFullDiffAndTightSeverities(t *testing.T) {
+	in := Input{Repo: "o/r", PRNumber: 7, Title: "Add cache"}
+	prompt := Prompt(in, "pr.diff", false)
+	require.Contains(t, prompt, "Review the pull request diff in the file pr.diff")
+	require.NotContains(t, prompt, "follow-up review")
+	require.NotContains(t, prompt, "Do not hunt for brand-new")
+	require.Contains(t, prompt, `"error": real bugs, security vulnerabilities, or broken behavior`)
+	require.Contains(t, prompt, `"warning": concrete correctness, reliability, or security risks that are likely to matter in practice`)
+	require.Contains(t, prompt, "Do not use warning for theoretical edge cases, style, or documentation nits")
+	require.Contains(t, prompt, `"info": minor polish or documentation tweaks`)
+}
+
+func TestPromptFollowUpReviewIsDeltaAware(t *testing.T) {
+	in := Input{
+		Repo: "o/r", PRNumber: 7, Title: "Add cache",
+		ReviewKind: "delta", PreviousHeadSHA: "aaaaaaa1111111",
+		PreviousFindings: []Finding{{File: "cache.go", Line: 12, Severity: "warning", Message: "unbounded map"}},
+		FullDiff:         "full-pr",
+	}
+	prompt := Prompt(in, "delta.diff", true)
+	require.Contains(t, prompt, "follow-up review")
+	require.Contains(t, prompt, "previous AgentFlow review covered commit aaaaaaa1111111")
+	require.Contains(t, prompt, "delta.diff is the commit delta")
+	require.Contains(t, prompt, "pr-full.diff is the current full pull request diff")
+	require.Contains(t, prompt, "unbounded map")
+	require.Contains(t, prompt, "Verify whether each prior finding was properly resolved")
+	require.Contains(t, prompt, "Review the new commit delta thoroughly")
+	require.Contains(t, prompt, "Do not hunt for brand-new low-severity or theoretical warning findings on untouched code")
+	require.Contains(t, prompt, "genuinely missed error-level correctness or security bug")
+	require.Contains(t, prompt, `"warning": concrete correctness, reliability, or security risks`)
+}
+
 func TestRunUsesPerReviewModelFromStdin(t *testing.T) {
 	bin, record := fakeAgent(t, `{"type":"result","subtype":"success","is_error":false,"result":"`+"```json\\n{\\\"summary\\\":\\\"fine\\\",\\\"findings\\\":[]}\\n```"+`"}`, 0)
 	input := `{"repo":"o/r","prNumber":1,"title":"t","model":"claude-opus-5-5-high","diff":"+++ b/a.go\n@@ -0,0 +1 @@\n+x"}`
