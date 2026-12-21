@@ -9,11 +9,15 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -26,6 +30,8 @@ import (
 	"agent-gateway/internal/telemetry"
 )
 
+var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
 type Activities struct {
 	Review ReviewConfig
 	Poller PollerConfig
@@ -36,18 +42,36 @@ type Activities struct {
 
 	ghOnce sync.Mutex
 	gh     *GitHubClient
+	auth   TokenProvider
+}
+
+func (a *Activities) tokenProvider() (TokenProvider, error) {
+	a.ghOnce.Lock()
+	defer a.ghOnce.Unlock()
+	if a.auth != nil {
+		return a.auth, nil
+	}
+	provider, err := githubAuthFromEnv(a.apiBase())
+	if err != nil {
+		return nil, err
+	}
+	a.auth = provider
+	return provider, nil
 }
 
 // github returns a shared client (shared so ETags persist across poll runs).
 func (a *Activities) github() (*GitHubClient, error) {
-	token, err := githubTokenFromEnv()
-	if err != nil {
-		return nil, err
-	}
 	a.ghOnce.Lock()
 	defer a.ghOnce.Unlock()
-	if a.gh == nil || a.gh.Token != token {
-		a.gh = NewGitHubClient(a.Review.Sink.APIBase, token)
+	if a.auth == nil {
+		provider, err := githubAuthFromEnv(a.apiBase())
+		if err != nil {
+			return nil, err
+		}
+		a.auth = provider
+	}
+	if a.gh == nil {
+		a.gh = NewGitHubClientWithProvider(a.Review.Sink.APIBase, a.auth)
 	}
 	return a.gh, nil
 }
@@ -57,6 +81,49 @@ func (a *Activities) apiBase() string {
 		return strings.TrimRight(a.Review.Sink.APIBase, "/")
 	}
 	return "https://api.github.com"
+}
+
+func (a *Activities) authorizeGitHubRequest(ctx context.Context, req *http.Request) error {
+	provider, err := a.tokenProvider()
+	if err != nil {
+		return err
+	}
+	token, err := provider.Token(ctx)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	return nil
+}
+
+func (a *Activities) canonicalGitHubDiffURL(repo string, pr int) string {
+	return fmt.Sprintf("%s/repos/%s/pulls/%d", a.apiBase(), repo, pr)
+}
+
+// resolveDiffURL returns the URL FetchDiff should download. GitHub API URLs
+// and the github sink always use the PR identified by repo/prNumber so a
+// caller-supplied diffUrl cannot redirect GITHUB_TOKEN at another repository.
+func (a *Activities) resolveDiffURL(request ReviewRequest) (string, bool, error) {
+	raw := strings.TrimSpace(request.DiffURL)
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false, temporal.NewNonRetryableApplicationError("diffUrl must be an absolute http(s) URL", "DiffFetchPermanent", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", false, temporal.NewNonRetryableApplicationError("diffUrl must be an absolute http(s) URL", "DiffFetchPermanent", nil)
+	}
+	api, err := url.Parse(a.apiBase() + "/")
+	if err != nil {
+		return "", false, err
+	}
+	githubAPI := strings.EqualFold(parsed.Host, api.Host) || a.Review.Sink.Type == "github"
+	if !githubAPI {
+		return raw, false, nil
+	}
+	if !githubRepoRe.MatchString(request.Repo) || request.PRNumber <= 0 {
+		return "", false, temporal.NewNonRetryableApplicationError("repo and prNumber are required to fetch a GitHub diff", "DiffFetchPermanent", nil)
+	}
+	return a.canonicalGitHubDiffURL(request.Repo, request.PRNumber), true, nil
 }
 
 // FetchDiff downloads the unified diff for a review request.
@@ -74,14 +141,18 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (diff
 		telemetry.RecordAttemptFinished(ctx, "FetchDiff", "", "", c, attemptAttrs(ctx)...)
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, request.DiffURL, nil)
+	diffURL, attachToken, err := a.resolveDiffURL(request)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, diffURL, nil)
 	if err != nil {
 		return "", err
 	}
 	// GitHub API PR URLs need the token and the diff media type.
-	if strings.HasPrefix(request.DiffURL, a.apiBase()+"/") {
-		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+	if attachToken {
+		if err := a.authorizeGitHubRequest(ctx, req); err != nil {
+			return "", err
 		}
 		req.Header.Set("Accept", "application/vnd.github.diff")
 	}
@@ -89,18 +160,41 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (diff
 	if err != nil {
 		return "", err
 	}
+	if attachToken && response.StatusCode == http.StatusUnauthorized {
+		response.Body.Close()
+		if provider, perr := a.tokenProvider(); perr == nil && provider.AppAuth() {
+			provider.Invalidate()
+			retry, rerr := http.NewRequestWithContext(ctx, http.MethodGet, diffURL, nil)
+			if rerr != nil {
+				return "", rerr
+			}
+			if err := a.authorizeGitHubRequest(ctx, retry); err != nil {
+				return "", err
+			}
+			retry.Header.Set("Accept", "application/vnd.github.diff")
+			response, err = http.DefaultClient.Do(retry)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			err := fmt.Errorf("fetching diff from %s: HTTP %d", diffURL, http.StatusUnauthorized)
+			return "", temporal.NewNonRetryableApplicationError(err.Error(), "DiffFetchPermanent", nil)
+		}
+	}
 	defer response.Body.Close()
 	span.SetAttributes(attribute.Int(telemetry.AttrHTTPStatus, response.StatusCode))
 	if response.StatusCode != http.StatusOK {
-		err := fmt.Errorf("fetching diff: HTTP %d", response.StatusCode)
+		err := fmt.Errorf("fetching diff from %s: HTTP %d", diffURL, response.StatusCode)
 		switch response.StatusCode {
 		case http.StatusUnauthorized, http.StatusNotFound:
 			return "", temporal.NewNonRetryableApplicationError(err.Error(), "DiffFetchPermanent", nil)
 		}
 		return "", err
 	}
-	limit := int64(a.Review.MaxDiffBytes) + 1
-	body, err := io.ReadAll(io.LimitReader(response.Body, limit))
+	// Stop one byte past the budget. That extra byte is a cap, not the
+	// remote object's size: a longer response must be skipped, never reviewed
+	// as if this prefix were the full diff.
+	body, err := io.ReadAll(io.LimitReader(response.Body, diffFetchLimit(a.Review.MaxDiffBytes)))
 	if err != nil {
 		return "", err
 	}
@@ -115,25 +209,74 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (diff
 	return string(body), nil
 }
 
+// diffFetchLimit is the most FetchDiff will read. The extra byte distinguishes
+// "fits in the budget" from "stopped early".
+func diffFetchLimit(maxDiffBytes int) int64 {
+	return int64(maxDiffBytes) + 1
+}
+
+// diffOverBudget explains why a diff must not be reviewed, or returns "" when
+// it fits. A length of max+1 is the fetch cap (the full size may be larger).
+// A greater length is an inline body whose real size is known.
+func diffOverBudget(diff string, maxDiffBytes int) string {
+	n := len(diff)
+	if n <= maxDiffBytes {
+		return ""
+	}
+	if n == maxDiffBytes+1 {
+		return fmt.Sprintf("diff exceeds the %d byte budget (read %d bytes, the fetch cap; full size may be larger; truncated diff not reviewed)", maxDiffBytes, n)
+	}
+	return fmt.Sprintf("diff is %d bytes, over the %d byte budget", n, maxDiffBytes)
+}
+
+// budgetSkipPatterns match the budget number embedded in diffOverBudget and in
+// comments posted by older builds ("over the N byte budget").
+var budgetSkipPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`over the ([0-9]+) byte budget`),
+	regexp.MustCompile(`exceeds the ([0-9]+) byte budget`),
+}
+
+// budgetSkipLimit returns the maxDiffBytes that produced a diff-budget skip,
+// or 0 when text is not one. Other skip reasons, including an empty diff,
+// return 0.
+func budgetSkipLimit(text string) int {
+	for _, re := range budgetSkipPatterns {
+		m := re.FindStringSubmatch(text)
+		if m == nil {
+			continue
+		}
+		n, err := strconv.Atoi(m[1])
+		if err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 type reviewerInput struct {
-	Repo     string `json:"repo"`
-	PRNumber int    `json:"prNumber"`
-	Title    string `json:"title"`
-	Diff     string `json:"diff"`
-	Model    string `json:"model,omitempty"`
+	Repo             string          `json:"repo"`
+	PRNumber         int             `json:"prNumber"`
+	Title            string          `json:"title"`
+	Diff             string          `json:"diff"`
+	Model            string          `json:"model,omitempty"`
+	ReviewKind       string          `json:"reviewKind,omitempty"`
+	PreviousHeadSHA  string          `json:"previousHeadSha,omitempty"`
+	PreviousFindings []ReviewFinding `json:"previousFindings,omitempty"`
+	FullDiff         string          `json:"fullDiff,omitempty"`
 }
 
 // RunReviewAgent executes the configured reviewer command (the headless agent
 // CLI in production, the bundled mock here) and parses its JSON verdict.
 func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) (result ReviewResult, err error) {
 	result = ReviewResult{
-		Repo:     request.Repo,
-		PRNumber: request.PRNumber,
-		HeadSHA:  request.HeadSHA,
-		Findings: []ReviewFinding{},
-		LabelKey: request.LabelKey,
-		Label:    request.Label,
-		Model:    request.Model,
+		Repo:           request.Repo,
+		PRNumber:       request.PRNumber,
+		HeadSHA:        request.HeadSHA,
+		Findings:       []ReviewFinding{},
+		LabelKey:       request.LabelKey,
+		Label:          request.Label,
+		Model:          request.Model,
+		ApproveOnClean: request.ApproveOnClean,
 	}
 	c := activityCorr(ctx, corr(request))
 	attemptExtra := attemptAttrs(ctx)
@@ -162,13 +305,17 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		telemetry.RecordAttemptFinished(ctx, "RunReviewAgent", outcome, telemetry.Classify(err, stderrTail), c, attemptExtra...)
 	}()
 
-	if len(request.Diff) > a.Review.MaxDiffBytes {
-		result.Skipped = fmt.Sprintf("diff is %d bytes, over the %d byte budget", len(request.Diff), a.Review.MaxDiffBytes)
+	reviewDiff := request.Diff
+	if request.ReviewKind == ReviewKindDelta {
+		reviewDiff = request.DeltaDiff
+	}
+	if reason := diffOverBudget(reviewDiff, a.Review.MaxDiffBytes); reason != "" {
+		result.Skipped = reason
 		result.Summary = "Review skipped: " + result.Skipped
 		invoke.SetAttributes(attribute.Bool(telemetry.AttrDiffOverBudget, true))
 		return result, nil
 	}
-	if strings.TrimSpace(request.Diff) == "" {
+	if strings.TrimSpace(reviewDiff) == "" && request.ReviewKind != ReviewKindDelta {
 		result.Skipped = "empty diff"
 		result.Summary = "Review skipped: empty diff"
 		return result, nil
@@ -196,13 +343,25 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	}()
 
 	_, prep := startSpan(ctx, telemetry.SpanReviewerPrepare, c)
-	input, err := json.Marshal(reviewerInput{
+	payload := reviewerInput{
 		Repo:     request.Repo,
 		PRNumber: request.PRNumber,
 		Title:    request.Title,
 		Diff:     request.Diff,
 		Model:    request.Model,
-	})
+	}
+	if request.ReviewKind == ReviewKindDelta {
+		payload.Diff = request.DeltaDiff
+		payload.ReviewKind = ReviewKindDelta
+		payload.PreviousHeadSHA = request.PreviousHeadSHA
+		payload.PreviousFindings = request.PreviousFindings
+		// The full diff is optional context. Drop it when it is over budget so
+		// a follow-up cannot smuggle a truncated or oversized body to the reviewer.
+		if diffOverBudget(request.Diff, a.Review.MaxDiffBytes) == "" {
+			payload.FullDiff = request.Diff
+		}
+	}
+	input, err := json.Marshal(payload)
 	telemetry.End(prep, err, "")
 	if err != nil {
 		return result, err
@@ -211,14 +370,27 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	ctx, sub := startSpan(ctx, telemetry.SpanReviewerSubproc, c)
 	cmd := exec.CommandContext(ctx, a.Review.ReviewerCommand[0], a.Review.ReviewerCommand[1:]...)
 	cmd.Stdin = bytes.NewReader(input)
-	parentEnv := os.Environ()
+	var extraEnv []string
 	if a.Review.ReviewerTimeout != "" {
-		parentEnv = append(parentEnv, "CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
+		// Config wins over the pod env so one file controls both timeouts.
+		extraEnv = append(extraEnv, "CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
 	}
 	if request.Model != "" {
-		parentEnv = append(parentEnv, "CURSOR_REVIEW_MODEL="+request.Model)
+		// Per-workflow model (also in the stdin payload).
+		extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
 	}
-	cmd.Env = telemetry.ChildEnv(parentEnv, ctx, "cursor-reviewer")
+	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...).
+	cmd.Env = telemetry.ChildEnv(reviewer.IsolatedEnv(extraEnv...), ctx, "cursor-reviewer")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// SIGTERM first so cursor-reviewer can tear down the CLI process group;
+	// WaitDelay then escalates to SIGKILL of the reviewer itself.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 10 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = io.MultiWriter(os.Stderr, &tailBuffer{buf: &stderr, max: 2048})
 	output, err := cmd.Output()
@@ -321,6 +493,66 @@ func (a *Activities) postToGitHub(ctx context.Context, result ReviewResult) erro
 		action = "created"
 	}
 	log.Printf("[orchestrator] review comment %s: %s#%d [%s %s] %s", action, result.Repo, result.PRNumber, result.LabelKey, result.Model, url)
+	if !result.ApproveOnClean {
+		return nil
+	}
+	if err := a.syncGitHubApproval(ctx, gh, result); err != nil {
+		return asTemporalError(err)
+	}
+	return nil
+}
+
+// syncGitHubApproval submits or dismisses AgentFlow's APPROVE review for
+// this label. Human reviews and other labels' approvals are left alone.
+func (a *Activities) syncGitHubApproval(ctx context.Context, gh *GitHubClient, result ReviewResult) error {
+	reviews, err := gh.ListPRReviews(ctx, result.Repo, result.PRNumber)
+	if err != nil {
+		return err
+	}
+	login, err := gh.authenticatedLogin(ctx)
+	if err != nil {
+		return err
+	}
+	if result.CleanForApproval() {
+		if result.HeadSHA == "" {
+			return nil
+		}
+		for _, review := range reviews {
+			if isAgentFlowApproval(review, result.LabelKey, login) && strings.EqualFold(review.CommitID, result.HeadSHA) {
+				log.Printf("[orchestrator] approval already present: %s#%d [%s] %s", result.Repo, result.PRNumber, result.LabelKey, shortSHA(result.HeadSHA))
+				return nil
+			}
+		}
+		stale := fmt.Sprintf("AgentFlow reviewed a newer commit `%s`.", shortSHA(result.HeadSHA))
+		for _, review := range reviews {
+			if !isAgentFlowApproval(review, result.LabelKey, login) || strings.EqualFold(review.CommitID, result.HeadSHA) {
+				continue
+			}
+			if err := gh.DismissPRReview(ctx, result.Repo, result.PRNumber, review.ID, stale); err != nil {
+				return err
+			}
+			log.Printf("[orchestrator] dismissed stale approval %d on %s#%d [%s]", review.ID, result.Repo, result.PRNumber, result.LabelKey)
+		}
+		if err := gh.SubmitPRApproval(ctx, result.Repo, result.PRNumber, result.HeadSHA, formatApprovalBody(result)); err != nil {
+			return err
+		}
+		log.Printf("[orchestrator] approved %s#%d [%s %s] %s", result.Repo, result.PRNumber, result.LabelKey, result.Model, shortSHA(result.HeadSHA))
+		return nil
+	}
+	reason := "has warnings/errors"
+	if result.Skipped != "" {
+		reason = "was skipped"
+	}
+	message := fmt.Sprintf("AgentFlow review of commit `%s` %s.", shortSHA(result.HeadSHA), reason)
+	for _, review := range reviews {
+		if !isAgentFlowApproval(review, result.LabelKey, login) {
+			continue
+		}
+		if err := gh.DismissPRReview(ctx, result.Repo, result.PRNumber, review.ID, message); err != nil {
+			return err
+		}
+		log.Printf("[orchestrator] dismissed approval %d on %s#%d [%s]: %s", review.ID, result.Repo, result.PRNumber, result.LabelKey, message)
+	}
 	return nil
 }
 

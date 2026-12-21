@@ -30,6 +30,13 @@ func TestTracingConfigFromFile(t *testing.T) {
 	require.Equal(t, "test", cfg.Tracing.Environment)
 }
 
+func TestLoadConfigKeepsWebhookField(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"webhook":{"host":"0.0.0.0","port":4819},"review":{"reviewerCommand":["x"]}}`))
+	require.NoError(t, err)
+	require.Equal(t, "0.0.0.0", cfg.Webhook.Host)
+	require.Equal(t, 4819, cfg.Webhook.Port)
+}
+
 func TestWorkerOptionsDefaultCap(t *testing.T) {
 	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["/app/mock-reviewer"]}}`))
 	require.NoError(t, err)
@@ -65,6 +72,29 @@ func TestPollerConfigValidation(t *testing.T) {
 	require.False(t, cfg.Poller.IncludeDrafts)
 }
 
+func TestMaxDiffBytesDefaultLeavesOtherCapsAlone(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]}}`))
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxDiffBytes, cfg.Review.MaxDiffBytes)
+	require.Equal(t, 500_000, cfg.Review.MaxDiffBytes)
+	reviewer, activity, err := cfg.Review.Timeouts()
+	require.NoError(t, err)
+	require.Equal(t, DefaultReviewerTimeout, reviewer)
+	require.Equal(t, DefaultActivityTimeout, activity)
+	require.Equal(t, DefaultMaxConcurrentActivities, cfg.Worker.MaxConcurrentActivities)
+}
+
+func TestMaxDiffBytesOverrideLeavesTimeoutsAlone(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"maxDiffBytes":123456,"reviewerTimeout":"12m","activityTimeout":"15m"},"worker":{"maxConcurrentActivities":4}}`))
+	require.NoError(t, err)
+	require.Equal(t, 123456, cfg.Review.MaxDiffBytes)
+	reviewer, activity, err := cfg.Review.Timeouts()
+	require.NoError(t, err)
+	require.Equal(t, 12*time.Minute, reviewer)
+	require.Equal(t, 15*time.Minute, activity)
+	require.Equal(t, 4, cfg.Worker.MaxConcurrentActivities)
+}
+
 func TestReviewTimeoutDefaults(t *testing.T) {
 	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]}}`))
 	require.NoError(t, err)
@@ -83,6 +113,47 @@ func TestReviewTimeoutsFromConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 20*time.Minute, r)
 	require.Equal(t, 25*time.Minute, a)
+}
+
+func TestApproveOnCleanDefaultsFalseAndDecodes(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]}}`))
+	require.NoError(t, err)
+	require.False(t, cfg.Review.ApproveOnClean)
+	require.False(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
+	for _, rule := range cfg.Review.Labels {
+		require.Nil(t, rule.ApproveOnClean)
+	}
+
+	cfg, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"approveOnClean":true}}`))
+	require.NoError(t, err)
+	require.True(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.True(t, cfg.Review.EffectiveApproveOnClean("claude"))
+}
+
+func TestApproveOnCleanPerLabelOverride(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"approveOnClean":true,
+		"labels":[
+			{"label":"agentic-review-default","key":"default"},
+			{"label":"agentic-review-claude","key":"claude","approveOnClean":false}
+		]}}`))
+	require.NoError(t, err)
+	require.True(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
+	require.NotNil(t, cfg.Review.Labels[1].ApproveOnClean)
+	require.False(t, *cfg.Review.Labels[1].ApproveOnClean)
+
+	cfg, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],
+		"labels":[
+			{"label":"agentic-review-default","key":"default","approveOnClean":true},
+			{"label":"agentic-review-claude","key":"claude"}
+		]}}`))
+	require.NoError(t, err)
+	require.False(t, cfg.Review.ApproveOnClean)
+	require.True(t, cfg.Review.EffectiveApproveOnClean("default"))
+	require.False(t, cfg.Review.EffectiveApproveOnClean("claude"))
 }
 
 func TestReviewTimeoutsRejectActivityNotAboveReviewer(t *testing.T) {

@@ -24,8 +24,8 @@ type SinkConfig struct {
 	// Type is "file" (write JSON under Dir) or "github" (post a PR comment).
 	Type string `json:"type"`
 	Dir  string `json:"dir,omitempty"`
-	// APIBase defaults to https://api.github.com; the token comes from the
-	// GITHUB_TOKEN environment variable at runtime.
+	// APIBase defaults to https://api.github.com; credentials come from
+	// GitHub App env vars or the GITHUB_TOKEN PAT at runtime.
 	APIBase string `json:"apiBase,omitempty"`
 }
 
@@ -34,9 +34,11 @@ type ReviewConfig struct {
 	// stdin and must print a ReviewResult-shaped JSON object ({"summary",
 	// "findings"}) on stdout. Swap the bundled mock for the headless Cursor
 	// CLI (or any agent) in production.
-	ReviewerCommand []string   `json:"reviewerCommand"`
-	MaxDiffBytes    int        `json:"maxDiffBytes"`
-	Sink            SinkConfig `json:"sink"`
+	ReviewerCommand []string `json:"reviewerCommand"`
+	// MaxDiffBytes caps the unified diff in bytes. An explicit JSON value
+	// replaces DefaultMaxDiffBytes. No environment variable overrides it.
+	MaxDiffBytes int        `json:"maxDiffBytes"`
+	Sink         SinkConfig `json:"sink"`
 	// ReviewerTimeout bounds one reviewer subprocess run (Go duration, default
 	// "12m"). LoadConfig always fills it in and the orchestrator passes it to
 	// the reviewer as CURSOR_REVIEW_TIMEOUT, overriding the pod environment.
@@ -52,9 +54,18 @@ type ReviewConfig struct {
 	// DefaultModel is the model for rules without one; empty falls back to
 	// $CURSOR_REVIEW_MODEL, then grok-4.7.
 	DefaultModel string `json:"defaultModel,omitempty"`
+	// ApproveOnClean, when true, submits a GitHub APPROVE review after a
+	// clean agent review (no warnings/errors, not skipped). Default false
+	// keeps comment-only behavior. Individual labels may override this.
+	ApproveOnClean bool `json:"approveOnClean,omitempty"`
 }
 
 const (
+	// DefaultMaxDiffBytes applies when review.maxDiffBytes is omitted.
+	// FetchDiff reads at most one extra byte so a longer body is skipped
+	// instead of reviewed as a truncated diff. 500000 leaves headroom over a
+	// ~409KB pull diff and still skips anything larger.
+	DefaultMaxDiffBytes    = 500_000
 	DefaultReviewerTimeout = 12 * time.Minute
 	DefaultActivityTimeout = 15 * time.Minute
 	// minTimeoutMargin is how much longer the activity must be than the
@@ -122,7 +133,7 @@ func LoadConfig(path string) (*Config, error) {
 	cfg := &Config{
 		Temporal: TemporalConfig{HostPort: "127.0.0.1:7233", Namespace: "default", TaskQueue: "code-review"},
 		Webhook:  WebhookConfig{Host: "127.0.0.1", Port: 4819},
-		Review:   ReviewConfig{MaxDiffBytes: 300_000, Sink: SinkConfig{Type: "file", Dir: "./reviews"}},
+		Review:   ReviewConfig{MaxDiffBytes: DefaultMaxDiffBytes, Sink: SinkConfig{Type: "file", Dir: "./reviews"}},
 		Worker:   WorkerConfig{MaxConcurrentActivities: DefaultMaxConcurrentActivities},
 		Poller:   PollerConfig{ScheduleID: "pr-poller", Interval: "15m", Owner: "hash167", IncludeDrafts: true},
 	}

@@ -99,7 +99,8 @@ func WithoutSpan(ctx context.Context) context.Context {
 }
 
 // ChildEnv copies parent, overrides OTEL_SERVICE_NAME, and injects TRACEPARENT.
-// It does not strip unrelated secrets (that is a separate env-allowlist change).
+// Callers must pass an allowlisted environment (reviewer.IsolatedEnv); this
+// helper does not strip secrets on its own.
 func ChildEnv(parent []string, ctx context.Context, serviceName string) []string {
 	out := make([]string, 0, len(parent)+4)
 	for _, kv := range parent {

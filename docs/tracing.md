@@ -6,10 +6,10 @@ Traces are a **debug projection**. Dedupe, evals and review records stay on Temp
 
 | Item | Detail |
 |---|---|
-| GitHub `main` | Orchestrator webhook + mock reviewer only. **No** poller, Cursor CLI reviewer, label gating, or 12m/15m timeouts. |
-| Implementation base | `feature/cursor-reviewer` @ `1acf4bb` (open PR #1). Manifests tagged **0.2.3**. |
+| GitHub `main` | Poller, Cursor CLI reviewer, label gating, GitHub App auth, follow-up reviews, and approve-on-clean. |
+| Implementation base | Current `main` after PRs #1–#8. |
 | Last known live | **0.2.4**: Temporal 15m poller, GitHub **and Origin** repos, label gating, Cursor CLI reviewer timeout 12m, activity 15m. |
-| Gap vs live 0.2.4 | This GitHub branch has GitHub-only polling (no Origin client). `agentflow.forge` defaults to `github` so Origin can be stamped later without a schema break. GitHub may lag the cluster; do not merge/revert unrelated PR #1 review fixes. |
+| Gap vs live 0.2.4 | This GitHub tree has GitHub-only polling (no Origin client). `agentflow.forge` defaults to `github` so Origin can be stamped later without a schema break. |
 | Honeycomb `test` | Confirmed empty of AgentFlow data (only fpl-web / movie-postcredits / battleships-bot). Last poll cannot be determined until this is deployed and enabled. |
 
 ## What is emitted

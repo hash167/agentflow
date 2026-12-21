@@ -40,6 +40,9 @@ func corrTarget(t ReviewTarget) telemetry.Correlation {
 }
 
 func activityCorr(ctx context.Context, base telemetry.Correlation) telemetry.Correlation {
+	if !activity.IsActivity(ctx) {
+		return base
+	}
 	info := activity.GetInfo(ctx)
 	base.Workflow = info.WorkflowExecution.ID
 	base.RunID = info.WorkflowExecution.RunID
@@ -47,6 +50,9 @@ func activityCorr(ctx context.Context, base telemetry.Correlation) telemetry.Cor
 }
 
 func attemptAttrs(ctx context.Context) []attribute.KeyValue {
+	if !activity.IsActivity(ctx) {
+		return nil
+	}
 	info := activity.GetInfo(ctx)
 	return []attribute.KeyValue{
 		attribute.Int(telemetry.AttrTemporalAttempt, int(info.Attempt)),
@@ -116,7 +122,7 @@ func diffFileCount(diff string) int {
 }
 
 func previousAttemptOutcome(ctx context.Context) string {
-	if activity.GetInfo(ctx).Attempt > 1 {
+	if activity.IsActivity(ctx) && activity.GetInfo(ctx).Attempt > 1 {
 		return telemetry.OutcomeUndetermined
 	}
 	return ""

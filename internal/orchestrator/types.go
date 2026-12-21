@@ -3,6 +3,8 @@
 // re-review on new pushes, and auditable results.
 package orchestrator
 
+import "strings"
+
 // ReviewRequest is the input to one review cycle. Either Diff is provided
 // inline or DiffURL points at a unified diff to fetch.
 type ReviewRequest struct {
@@ -17,17 +19,34 @@ type ReviewRequest struct {
 	LabelKey string `json:"labelKey,omitempty"`
 	Label    string `json:"label,omitempty"`
 	Model    string `json:"model,omitempty"`
+	// ApproveOnClean is the effective setting for this review's label rule.
+	ApproveOnClean bool `json:"approveOnClean,omitempty"`
 	// Forge is "github" (default) or "origin". Used as a correlation attribute
 	// only; this branch's poller talks to GitHub.
 	Forge string `json:"forge,omitempty"`
 	// RunKind is prod (default) or eval. Eval comment posting is a separate
 	// change; traces still stamp the kind when callers set it.
 	RunKind string `json:"runKind,omitempty"`
-	// TraceLink is a W3C traceparent for the poller/webhook span that started
+	// TraceLink is a W3C traceparent for the poller span that started
 	// this cycle. Activities add an OTel link; it is never used as a parent
 	// (the poller must not own the review trace).
 	TraceLink string `json:"traceLink,omitempty"`
+	// ReviewKind is "delta" for a follow-up review of PreviousHeadSHA..HeadSHA.
+	// Empty or "full" means a first review (or a fallback full-diff review).
+	ReviewKind       string          `json:"reviewKind,omitempty"`
+	PreviousHeadSHA  string          `json:"previousHeadSha,omitempty"`
+	PreviousFindings []ReviewFinding `json:"previousFindings,omitempty"`
+	DeltaDiff        string          `json:"deltaDiff,omitempty"`
 }
+
+const (
+	// ReviewKindFull is a first review, or a follow-up that fell back to the
+	// full PR diff (force-push, rebase, or compare failure).
+	ReviewKindFull = "full"
+	// ReviewKindDelta is a follow-up review of the commits since the last
+	// AgentFlow review of this PR/label.
+	ReviewKindDelta = "delta"
+)
 
 type ReviewFinding struct {
 	File     string `json:"file"`
@@ -47,6 +66,24 @@ type ReviewResult struct {
 	LabelKey string `json:"labelKey,omitempty"`
 	Label    string `json:"label,omitempty"`
 	Model    string `json:"model,omitempty"`
+	// ApproveOnClean is the effective setting copied from the request.
+	ApproveOnClean bool `json:"approveOnClean,omitempty"`
+}
+
+// CleanForApproval reports whether this result may receive a GitHub APPROVE:
+// the review ran (Skipped is empty) and no finding is warning or error
+// (case-insensitive). Zero findings and info-only findings are clean.
+func (r ReviewResult) CleanForApproval() bool {
+	if r.Skipped != "" {
+		return false
+	}
+	for _, f := range r.Findings {
+		switch strings.ToLower(strings.TrimSpace(f.Severity)) {
+		case "warning", "error":
+			return false
+		}
+	}
+	return true
 }
 
 // Status is returned by the workflow's "status" query.

@@ -1,6 +1,6 @@
 // The code-review control plane: runs the Temporal worker that hosts
-// CodeReviewWorkflow and an HTTP webhook receiver that starts/signals
-// per-PR workflows.
+// CodeReviewWorkflow and PRPollerWorkflow, plus an internal HTTP server
+// for health and review status.
 package main
 
 import (
@@ -21,6 +21,33 @@ import (
 	"agent-gateway/internal/telemetry"
 )
 
+func runOperator(cfg *orchestrator.Config, c client.Client, args orchestrator.Args) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var result orchestrator.OperatorResult
+	switch args.Command {
+	case "trigger-poller":
+		if !cfg.Poller.Enabled {
+			result = orchestrator.OperatorResult{Status: orchestrator.StatusError, ScheduleID: cfg.Poller.ScheduleID, Detail: "poller is disabled"}
+			break
+		}
+		handle := c.ScheduleClient().GetHandle(ctx, cfg.Poller.ScheduleID)
+		result, _ = orchestrator.TriggerPollNow(ctx, handle, cfg.Poller.ScheduleID)
+	case "retry-skipped":
+		acts := &orchestrator.Activities{
+			Review: cfg.Review, Poller: cfg.Poller, Temporal: c, TaskQueue: cfg.Temporal.TaskQueue,
+		}
+		result, _ = orchestrator.RunRetrySkipped(ctx, cfg, args.Repo, args.PR, args.HeadSHA, orchestrator.NewRetrySource(acts))
+	default:
+		result = orchestrator.OperatorResult{Status: orchestrator.StatusError, Detail: "unknown operator command"}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(result)
+	log.Printf("[orchestrator] %s %s", args.Command, result.Status)
+	return result.ExitCode()
+}
+
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -28,13 +55,17 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 func main() {
-	// "orchestrator trigger-poller" triggers one poller run now (kubectl exec).
-	triggerPoller := len(os.Args) > 1 && os.Args[1] == "trigger-poller"
-	configPath := "./orchestrator.config.json"
-	if len(os.Args) > 1 && !triggerPoller {
-		configPath = os.Args[1]
-	} else if env := os.Getenv("ORCHESTRATOR_CONFIG"); env != "" {
-		configPath = env
+	parsed, err := orchestrator.ParseArgs(os.Args[1:])
+	if err != nil {
+		log.Fatalf("[orchestrator] %v", err)
+	}
+	configPath := parsed.ConfigPath
+	if configPath == "" {
+		if env := os.Getenv("ORCHESTRATOR_CONFIG"); env != "" {
+			configPath = env
+		} else {
+			configPath = "./orchestrator.config.json"
+		}
 	}
 	cfg, err := orchestrator.LoadConfig(configPath)
 	if err != nil {
@@ -61,14 +92,10 @@ func main() {
 	}
 	defer temporalClient.Close()
 
-	if triggerPoller {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := temporalClient.ScheduleClient().GetHandle(ctx, cfg.Poller.ScheduleID).Trigger(ctx, client.ScheduleTriggerOptions{}); err != nil {
-			log.Fatalf("[orchestrator] cannot trigger schedule %s: %v", cfg.Poller.ScheduleID, err)
-		}
-		log.Printf("[orchestrator] triggered schedule %s", cfg.Poller.ScheduleID)
-		return
+	if parsed.Command != "" {
+		code := runOperator(cfg, temporalClient, parsed)
+		temporalClient.Close()
+		os.Exit(code)
 	}
 
 	_, reviewActivityTimeout, _ := cfg.Review.Timeouts() // validated in LoadConfig
@@ -90,8 +117,14 @@ func main() {
 	log.Printf("[orchestrator] worker caps: maxConcurrentActivities=%d maxConcurrentWorkflowTasks=%d (0 = SDK default)",
 		workerOptions.MaxConcurrentActivityExecutionSize, workerOptions.MaxConcurrentWorkflowTaskExecutionSize)
 	log.Printf("[orchestrator] reviewer=%v sink=%s", cfg.Review.ReviewerCommand, cfg.Review.Sink.Type)
+	if cfg.Poller.Enabled || cfg.Review.Sink.Type == "github" {
+		if err := orchestrator.ValidateGitHubAuth(cfg.Review.Sink.APIBase); err != nil {
+			log.Fatalf("[orchestrator] GitHub auth: %v", err)
+		}
+	}
 	for _, rule := range cfg.Review.Labels {
-		log.Printf("[orchestrator] review label %q -> key=%s model=%s", rule.Label, rule.Key, rule.Model)
+		log.Printf("[orchestrator] review label %q -> key=%s model=%s approveOnClean=%v",
+			rule.Label, rule.Key, rule.Model, rule.EffectiveApproveOnClean(cfg.Review.ApproveOnClean))
 	}
 
 	if cfg.Poller.Enabled {
@@ -108,67 +141,7 @@ func main() {
 	workerErr := make(chan error, 1)
 	go func() { workerErr <- reviewWorker.Run(worker.InterruptCh()) }()
 
-	webhookToken := os.Getenv("WEBHOOK_TOKEN")
-
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hooks/pr", func(w http.ResponseWriter, r *http.Request) {
-		if webhookToken != "" && r.Header.Get("X-Webhook-Token") != webhookToken {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or missing X-Webhook-Token"})
-			return
-		}
-		// Same label gating as the poller: "labels" lists the PR's labels and
-		// one review workflow starts per matching review label.
-		var body struct {
-			orchestrator.ReviewRequest
-			Labels []string `json:"labels"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
-			return
-		}
-		request := body.ReviewRequest
-		if request.Repo == "" || request.PRNumber <= 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and prNumber are required"})
-			return
-		}
-		if request.Diff == "" && request.DiffURL == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "one of diff or diffUrl is required"})
-			return
-		}
-
-		rules := orchestrator.MatchLabels(cfg.Review.Labels, body.Labels)
-		if len(rules) == 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"skipped": "no review label", "workflowIds": []string{}})
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		ids := []string{}
-		for _, rule := range rules {
-			req := request
-			req.LabelKey, req.Label, req.Model = rule.Key, rule.Label, rule.Model
-			if req.Forge == "" {
-				req.Forge = telemetry.ForgeGitHub
-			}
-			workflowID := orchestrator.ReviewWorkflowID(req.Repo, req.PRNumber, rule.Key)
-			sctx, span := telemetry.Start(ctx, telemetry.SpanStartTarget)
-			req.TraceLink = telemetry.TraceParent(sctx)
-			telemetry.RecordCycleStarted(sctx, telemetry.Correlation{
-				Repo: req.Repo, Forge: req.Forge, PRNumber: req.PRNumber, HeadSHA: req.HeadSHA,
-				LabelKey: req.LabelKey, Label: req.Label, Model: req.Model,
-				ReviewKey: workflowID, RunKind: req.RunKind,
-			}, req.TraceLink)
-			if err := orchestrator.StartReview(telemetry.WithoutSpan(sctx), temporalClient, cfg.Temporal.TaskQueue, workflowID, req); err != nil {
-				telemetry.End(span, err, "")
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "cannot start workflow: " + err.Error(), "workflowIds": ids})
-				return
-			}
-			span.End()
-			ids = append(ids, workflowID)
-		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"workflowIds": ids})
-	})
-
 	mux.HandleFunc("GET /reviews", func(w http.ResponseWriter, r *http.Request) {
 		repo := r.URL.Query().Get("repo")
 		pr, _ := strconv.Atoi(r.URL.Query().Get("pr"))
@@ -204,11 +177,8 @@ func main() {
 	httpErr := make(chan error, 1)
 	go func() { httpErr <- httpServer.ListenAndServe() }()
 
-	log.Printf("[orchestrator] webhook listening on http://%s/hooks/pr", address)
+	log.Printf("[orchestrator] http listening on http://%s (GET /healthz, GET /reviews)", address)
 	log.Printf("[orchestrator] temporal=%s namespace=%s taskQueue=%s", cfg.Temporal.HostPort, cfg.Temporal.Namespace, cfg.Temporal.TaskQueue)
-	if webhookToken == "" {
-		log.Printf("[orchestrator] WEBHOOK_TOKEN not set; webhook is unauthenticated (fine for localhost only)")
-	}
 
 	select {
 	case err := <-workerErr:

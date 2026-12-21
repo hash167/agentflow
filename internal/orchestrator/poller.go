@@ -66,9 +66,14 @@ type ReviewTarget struct {
 func (t ReviewTarget) Key() string { return ReviewWorkflowID(t.Repo, t.PRNumber, t.LabelKey) }
 
 // Reviewed is the last (head SHA, model) reviewed or started for a target.
+// SkipBudget is non-zero only when that attempt finished as a diff-budget
+// skip under that many bytes. Phase is set from a workflow query; a comment
+// fallback leaves it empty.
 type Reviewed struct {
-	HeadSHA string `json:"headSha"`
-	Model   string `json:"model"`
+	HeadSHA    string `json:"headSha"`
+	Model      string `json:"model"`
+	SkipBudget int    `json:"skipBudget,omitempty"`
+	Phase      string `json:"phase,omitempty"`
 }
 
 // PollSummary is the PRPollerWorkflow result (also logged).
@@ -86,6 +91,9 @@ type ListOpenPRsResult struct {
 	Repos   []string       `json:"repos"`
 	PRs     []PRInfo       `json:"prs"`
 	Targets []ReviewTarget `json:"targets"`
+	// MaxDiffBytes is the worker's review budget at poll time. The workflow
+	// uses it to decide whether a finished diff-budget skip may run once more.
+	MaxDiffBytes int `json:"maxDiffBytes"`
 }
 
 // TargetsForPRs applies label gating: unlabeled PRs produce no targets.
@@ -99,16 +107,27 @@ func TargetsForPRs(prs []PRInfo, rules []LabelRule) []ReviewTarget {
 	return out
 }
 
-// TargetsNeedingReview is the dedupe rule: a target needs a review only when
-// its (head SHA, model) differs from the last one reviewed or started.
-func TargetsNeedingReview(targets []ReviewTarget, last map[string]Reviewed) []ReviewTarget {
+// TargetsNeedingReview is the dedupe rule. A target is reviewed when its
+// (head SHA, model) is new. A finished diff-budget skip of the same head and
+// model is reviewed once more only when maxDiffBytes is strictly greater than
+// the budget that produced the skip. The same budget does not retry. An
+// in-progress review (any phase other than done) is left alone. A successful
+// review is not repeated because the budget later grew.
+func TargetsNeedingReview(targets []ReviewTarget, last map[string]Reviewed, maxDiffBytes int) []ReviewTarget {
 	var out []ReviewTarget
 	for _, t := range targets {
 		if t.HeadSHA == "" {
 			continue
 		}
-		if prev, ok := last[t.Key()]; ok && prev.HeadSHA != "" &&
+		prev, ok := last[t.Key()]
+		if ok && prev.HeadSHA != "" &&
 			strings.EqualFold(prev.HeadSHA, t.HeadSHA) && strings.EqualFold(prev.Model, t.Model) {
+			if prev.Phase != "" && prev.Phase != "done" {
+				continue
+			}
+			if prev.SkipBudget > 0 && maxDiffBytes > prev.SkipBudget {
+				out = append(out, t)
+			}
 			continue
 		}
 		out = append(out, t)
@@ -141,7 +160,7 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 		if err := workflow.ExecuteActivity(actx, a.LastReviewedTargets, listed.Targets).Get(ctx, &last); err != nil {
 			return summary, err
 		}
-		todo := TargetsNeedingReview(listed.Targets, last)
+		todo := TargetsNeedingReview(listed.Targets, last, listed.MaxDiffBytes)
 		summary.Unchanged = len(listed.Targets) - len(todo)
 		if len(todo) > 0 {
 			if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, todo).Get(ctx, &summary.Triggered); err != nil {
@@ -151,7 +170,7 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 	}
 	workflow.GetLogger(ctx).Info("pr-poller run",
 		"repos", len(summary.Repos), "openPRs", summary.OpenPRs, "unlabeled", summary.Unlabeled, "targets", summary.Targets,
-		"triggered", len(summary.Triggered), "unchanged", summary.Unchanged)
+		"triggered", strings.Join(summary.Triggered, ","), "unchanged", summary.Unchanged)
 	return summary, nil
 }
 
@@ -187,7 +206,9 @@ type ghPull struct {
 }
 
 // ListOpenPRs lists open PRs in the owner's non-archived repos visible to
-// GITHUB_TOKEN, filtered by the allow/deny lists and the draft setting.
+// the configured GitHub credentials, filtered by the allow/deny lists and
+// the draft setting. Installation tokens cannot call /user/repos, so App
+// auth lists GET /installation/repositories instead.
 func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult, err error) {
 	scheduleID := a.Poller.ScheduleID
 	if scheduleID == "" {
@@ -226,11 +247,11 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 	if minRemaining <= 0 {
 		minRemaining = 100
 	}
-	repos, err := getAll[ghRepo](ctx, gh, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=full_name", "list repos")
+	repos, err := listVisibleRepos(ctx, gh)
 	if err != nil {
 		return ListOpenPRsResult{}, asTemporalError(err)
 	}
-	result = ListOpenPRsResult{Repos: []string{}, PRs: []PRInfo{}}
+	result = ListOpenPRsResult{Repos: []string{}, PRs: []PRInfo{}, MaxDiffBytes: a.Review.MaxDiffBytes}
 	for _, repo := range repos {
 		if !strings.EqualFold(repo.Owner.Login, cfg.Owner) || repo.Archived || repo.Disabled {
 			continue
@@ -245,8 +266,8 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 	}
 	sort.Strings(result.Repos)
 	for _, repo := range result.Repos {
-		if gh.RateRemaining >= 0 && gh.RateRemaining < minRemaining {
-			activity.GetLogger(ctx).Warn("github rate limit low; stopping this poll early", "remaining", gh.RateRemaining)
+		if remaining := gh.Remaining(); remaining >= 0 && remaining < minRemaining {
+			activity.GetLogger(ctx).Warn("github rate limit low; stopping this poll early", "remaining", remaining)
 			_, skip := telemetry.Start(ctx, telemetry.SpanScanRepo,
 				attribute.String(telemetry.AttrRepo, repo),
 				attribute.String(telemetry.AttrForge, telemetry.ForgeGitHub),
@@ -266,7 +287,7 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 			// Any non-rate-limit 4xx (no access, empty/blocked repo...) only
 			// skips that repo; it must not fail the whole poll.
 			if errors.As(listErr, &ghErr) && !ghErr.RateLimited && ghErr.Status >= 400 && ghErr.Status < 500 {
-				activity.GetLogger(ctx).Warn("skipping repo", "repo", repo, "status", ghErr.Status)
+				activity.GetLogger(ctx).Warn("skipping repo", "repo", repo, "error", listErr.Error())
 				scan.SetAttributes(attribute.String(telemetry.AttrScanSkipped, fmt.Sprintf("http_%d", ghErr.Status)))
 				scan.End()
 				continue
@@ -284,8 +305,7 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 				labels = append(labels, l.Name)
 			}
 			open++
-			info := PRInfo{Repo: repo, PRNumber: p.Number, Title: p.Title, HeadSHA: p.Head.SHA, Draft: p.Draft, Labels: labels}
-			result.PRs = append(result.PRs, info)
+			result.PRs = append(result.PRs, PRInfo{Repo: repo, PRNumber: p.Number, Title: p.Title, HeadSHA: p.Head.SHA, Draft: p.Draft, Labels: labels})
 			if len(MatchLabels(a.Review.Labels, labels)) > 0 {
 				labeled++
 			}
@@ -301,10 +321,11 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 }
 
 // LastReviewedTargets returns, per target workflow ID, the (head SHA, model)
-// last reviewed or currently under review: first from the target workflow's
-// status query (running and closed executions within retention), then from
-// the head/model markers in that label's comment. Comments without a model
-// marker (pre-label reviews) do not count, so labelling a PR reviews it.
+// last reviewed or currently under review: first from a running or
+// successfully completed workflow (failed executions do not count), then
+// from the head/model markers in that label's comment. Comments without a
+// model marker (pre-label reviews) do not count, so labelling a PR reviews it.
+// A finished diff-budget skip also carries the budget that skipped it.
 func (a *Activities) LastReviewedTargets(ctx context.Context, targets []ReviewTarget) (out map[string]Reviewed, err error) {
 	c := telemetry.Correlation{}
 	telemetry.RecordAttemptStarted(ctx, "LastReviewedTargets", c, attemptAttrs(ctx)...)
@@ -318,48 +339,23 @@ func (a *Activities) LastReviewedTargets(ctx context.Context, targets []ReviewTa
 	out = map[string]Reviewed{}
 	for _, t := range targets {
 		activity.RecordHeartbeat(ctx, t.Key())
-		tc := corrTarget(t)
-		_, span := startSpan(ctx, telemetry.SpanDedupeCheck, tc)
+		_, span := startSpan(ctx, telemetry.SpanDedupeCheck, corrTarget(t))
+		rec, recErr := a.reviewedTarget(ctx, t)
+		if recErr != nil {
+			telemetry.End(span, recErr, "")
+			return nil, recErr
+		}
 		source, decision := "none", "review"
-		if r := a.reviewedFromWorkflow(ctx, t.Key()); r.HeadSHA != "" {
-			out[t.Key()] = r
-			source = "workflow_query"
-			if strings.EqualFold(r.HeadSHA, t.HeadSHA) && strings.EqualFold(r.Model, t.Model) {
+		if rec.HeadSHA != "" {
+			out[t.Key()] = rec
+			source = "workflow_or_comment"
+			if strings.EqualFold(rec.HeadSHA, t.HeadSHA) && strings.EqualFold(rec.Model, t.Model) {
 				decision = "skip"
 			}
 			span.SetAttributes(
-				attribute.String(telemetry.AttrDedupeSource, source),
-				attribute.String(telemetry.AttrDedupeDecision, decision),
-				attribute.String(telemetry.AttrDedupePrevSHA, r.HeadSHA),
-				attribute.String(telemetry.AttrDedupePrevModel, r.Model),
+				attribute.String(telemetry.AttrDedupePrevSHA, rec.HeadSHA),
+				attribute.String(telemetry.AttrDedupePrevModel, rec.Model),
 			)
-			span.End()
-			continue
-		}
-		if a.Review.Sink.Type == "github" {
-			gh, ghErr := a.github()
-			if ghErr != nil {
-				telemetry.End(span, ghErr, "")
-				return nil, ghErr
-			}
-			comment, findErr := gh.FindReviewComment(ctx, t.Repo, t.PRNumber, MarkerFor(t.LabelKey))
-			if findErr != nil {
-				telemetry.End(span, findErr, "")
-				return nil, asTemporalError(findErr)
-			}
-			if comment != nil {
-				if sha, model := HeadSHAFromComment(comment.Body), ModelFromComment(comment.Body); sha != "" && model != "" {
-					out[t.Key()] = Reviewed{HeadSHA: sha, Model: model}
-					source = "comment_marker"
-					if strings.EqualFold(sha, t.HeadSHA) && strings.EqualFold(model, t.Model) {
-						decision = "skip"
-					}
-					span.SetAttributes(
-						attribute.String(telemetry.AttrDedupePrevSHA, sha),
-						attribute.String(telemetry.AttrDedupePrevModel, model),
-					)
-				}
-			}
 		}
 		span.SetAttributes(
 			attribute.String(telemetry.AttrDedupeSource, source),
@@ -370,31 +366,140 @@ func (a *Activities) LastReviewedTargets(ctx context.Context, targets []ReviewTa
 	return out, nil
 }
 
-func (a *Activities) reviewedFromWorkflow(ctx context.Context, workflowID string) Reviewed {
+type workflowQuery int
+
+const (
+	queryNotFound workflowQuery = iota
+	queryFound
+	queryUnknown
+)
+
+// reviewedTarget resolves one target from its workflow query, then its comment.
+// A query that fails for a reason other than not-found still uses the comment
+// for the head and model, but drops the skip budget so a blip cannot retry.
+func (a *Activities) reviewedTarget(ctx context.Context, t ReviewTarget) (Reviewed, error) {
+	rec, q := a.reviewedFromWorkflow(ctx, t.Key())
+	if q == queryFound && rec.HeadSHA != "" {
+		return rec, nil
+	}
+	comment := Reviewed{}
+	if a.Review.Sink.Type == "github" {
+		gh, err := a.github()
+		if err != nil {
+			return Reviewed{}, err
+		}
+		found, err := gh.FindReviewComment(ctx, t.Repo, t.PRNumber, MarkerFor(t.LabelKey))
+		if err != nil {
+			var ghErr *GitHubError
+			if errors.As(err, &ghErr) && !ghErr.RateLimited && (ghErr.Status == 403 || ghErr.Status == 404) {
+				activity.GetLogger(ctx).Warn("skipping review comment lookup", "target", t.Key(), "error", err.Error())
+				return Reviewed{}, nil
+			}
+			return Reviewed{}, asTemporalError(err)
+		}
+		if found != nil {
+			comment = reviewedFromComment(found.Body)
+		}
+	}
+	return mergeReviewRecord(rec, q, comment), nil
+}
+
+func (a *Activities) reviewedFromWorkflow(ctx context.Context, workflowID string) (Reviewed, workflowQuery) {
 	if a.Temporal == nil {
-		return Reviewed{}
+		return Reviewed{}, queryNotFound
 	}
 	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+
+	desc, err := a.Temporal.DescribeWorkflowExecution(qctx, workflowID, "")
+	if err != nil {
+		var notFound *serviceerror.NotFound
+		if errors.As(err, &notFound) {
+			return Reviewed{}, queryNotFound
+		}
+		activity.GetLogger(ctx).Warn("workflow describe failed", "workflow", workflowID, "error", err.Error())
+		return Reviewed{}, queryUnknown
+	}
+	info := desc.GetWorkflowExecutionInfo()
+	if info == nil {
+		return Reviewed{}, queryUnknown
+	}
+	switch info.GetStatus() {
+	case enums.WORKFLOW_EXECUTION_STATUS_RUNNING, enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+	default:
+		// Failed, terminated, timed out or cancelled: do not treat HeadSHA as
+		// reviewed, otherwise the poller never retries until a new push.
+		return Reviewed{}, queryNotFound
+	}
+
 	resp, err := a.Temporal.QueryWorkflow(qctx, workflowID, "", QueryStatus)
 	if err != nil {
 		var notFound *serviceerror.NotFound
-		if !errors.As(err, &notFound) {
+		if errors.As(err, &notFound) {
+			return Reviewed{}, queryNotFound
+		}
+		if activity.IsActivity(ctx) {
 			activity.GetLogger(ctx).Warn("status query failed", "workflow", workflowID, "error", err.Error())
 		}
-		return Reviewed{}
+		return Reviewed{}, queryUnknown
 	}
 	var status Status
 	if err := resp.Get(&status); err != nil {
+		return Reviewed{}, queryUnknown
+	}
+	return reviewedFromStatus(status), queryFound
+}
+
+// reviewedFromStatus copies the workflow query. SkipBudget is set only when
+// the cycle finished and its result is for this same head and model, so an
+// in-flight review is not restarted and a newer head does not inherit an
+// older skip.
+func reviewedFromStatus(status Status) Reviewed {
+	head, model := status.HeadSHA, status.Model
+	if head == "" && status.LastResult != nil {
+		head = status.LastResult.HeadSHA
+		if model == "" {
+			model = status.LastResult.Model
+		}
+	}
+	if head == "" {
 		return Reviewed{}
 	}
-	if status.HeadSHA != "" {
-		return Reviewed{HeadSHA: status.HeadSHA, Model: status.Model}
+	rec := Reviewed{HeadSHA: head, Model: model, Phase: status.Phase}
+	if status.Phase != "done" || status.LastResult == nil {
+		return rec
 	}
-	if status.LastResult != nil {
-		return Reviewed{HeadSHA: status.LastResult.HeadSHA, Model: status.LastResult.Model}
+	result := status.LastResult
+	if !strings.EqualFold(result.HeadSHA, head) {
+		return rec
 	}
-	return Reviewed{}
+	if result.Model != "" && !strings.EqualFold(result.Model, model) {
+		return rec
+	}
+	rec.SkipBudget = budgetSkipLimit(result.Skipped)
+	return rec
+}
+
+func reviewedFromComment(body string) Reviewed {
+	sha, model := HeadSHAFromComment(body), ModelFromComment(body)
+	if sha == "" || model == "" {
+		return Reviewed{}
+	}
+	return Reviewed{HeadSHA: sha, Model: model, SkipBudget: budgetSkipLimit(body)}
+}
+
+func mergeReviewRecord(fromWorkflow Reviewed, q workflowQuery, comment Reviewed) Reviewed {
+	if q == queryFound && fromWorkflow.HeadSHA != "" {
+		return fromWorkflow
+	}
+	if q == queryUnknown {
+		comment.SkipBudget = 0
+		comment.Phase = ""
+	}
+	if fromWorkflow.HeadSHA != "" {
+		return fromWorkflow
+	}
+	return comment
 }
 
 // StartReviewTargets signal-with-starts one review workflow per target
@@ -416,18 +521,10 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 	for _, t := range targets {
 		tc := corrTarget(t)
 		sctx, span := startSpan(ctx, telemetry.SpanStartTarget, tc)
-		request := ReviewRequest{
-			Repo:      t.Repo,
-			PRNumber:  t.PRNumber,
-			Title:     t.Title,
-			HeadSHA:   t.HeadSHA,
-			DiffURL:   fmt.Sprintf("%s/repos/%s/pulls/%d", a.apiBase(), t.Repo, t.PRNumber),
-			LabelKey:  t.LabelKey,
-			Label:     t.Label,
-			Model:     t.Model,
-			Forge:     telemetry.ForgeGitHub,
-			TraceLink: telemetry.TraceParent(sctx),
-		}
+		request := reviewRequestForTarget(a.apiBase(), t)
+		request.ApproveOnClean = a.Review.EffectiveApproveOnClean(t.LabelKey)
+		request.Forge = telemetry.ForgeGitHub
+		request.TraceLink = telemetry.TraceParent(sctx)
 		telemetry.RecordCycleStarted(sctx, tc, request.TraceLink)
 		// Fresh trace for the review workflow: link, don't parent, under the poller.
 		startErr := StartReview(telemetry.WithoutSpan(sctx), a.Temporal, a.TaskQueue, t.Key(), request)
