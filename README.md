@@ -160,6 +160,8 @@ kubectl -n agent-gateway exec deploy/orchestrator -- \
 
 This still uses the poller's GitHub credential, allowlist, draft setting, and label rules. It starts a review only for a label whose latest finished result for that exact head and model was a diff-budget skip, and only when the loaded `review.maxDiffBytes` is greater than the budget in that skip. A successful review is left alone. A review already in progress is reported as `running` and is not signaled again. History and the existing comment are not deleted or edited by the command; a started review posts through the normal sink when it finishes. The same exit codes apply. `orchestrator trigger-poller` with any other arguments is rejected.
 
+**Tracing** (optional, no-op by default): OTLP via `OTEL_EXPORTER_OTLP_ENDPOINT` through an in-cluster collector to Honeycomb. See [docs/tracing.md](docs/tracing.md) for span names, the last-poll query, activation, and rollback. Do not put ingest keys in app configs.
+
 ## Deployment
 
 One multi-stage `Dockerfile` builds all four static binaries into a single distroless image (gateway is the entrypoint; the orchestrator deployment overrides `command`). Two supported paths:

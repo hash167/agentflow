@@ -11,6 +11,8 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+
+	"agent-gateway/internal/telemetry"
 )
 
 // Operator statuses are the only values printed for a manual poll or a
@@ -467,7 +469,13 @@ func (a *Activities) startTargetReview(ctx context.Context, t ReviewTarget) erro
 	}
 	request := reviewRequestForTarget(a.apiBase(), t)
 	request.ApproveOnClean = a.Review.EffectiveApproveOnClean(t.LabelKey)
-	return StartReview(ctx, a.Temporal, a.TaskQueue, t.Key(), request)
+	request.Forge = telemetry.ForgeGitHub
+	sctx, span := startSpan(ctx, telemetry.SpanStartTarget, corrTarget(t))
+	request.TraceLink = telemetry.TraceParent(sctx)
+	telemetry.RecordCycleStarted(sctx, corrTarget(t), request.TraceLink)
+	err := StartReview(telemetry.WithoutSpan(sctx), a.Temporal, a.TaskQueue, t.Key(), request)
+	telemetry.End(span, err, "")
+	return err
 }
 
 func reviewRequestForTarget(apiBase string, t ReviewTarget) ReviewRequest {

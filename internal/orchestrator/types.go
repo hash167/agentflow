@@ -21,6 +21,16 @@ type ReviewRequest struct {
 	Model    string `json:"model,omitempty"`
 	// ApproveOnClean is the effective setting for this review's label rule.
 	ApproveOnClean bool `json:"approveOnClean,omitempty"`
+	// Forge is "github" (default) or "origin". Used as a correlation attribute
+	// only; this branch's poller talks to GitHub.
+	Forge string `json:"forge,omitempty"`
+	// RunKind is prod (default) or eval. Eval comment posting is a separate
+	// change; traces still stamp the kind when callers set it.
+	RunKind string `json:"runKind,omitempty"`
+	// TraceLink is a W3C traceparent for the poller span that started
+	// this cycle. Activities add an OTel link; it is never used as a parent
+	// (the poller must not own the review trace).
+	TraceLink string `json:"traceLink,omitempty"`
 	// ReviewKind is "delta" for a follow-up review of PreviousHeadSHA..HeadSHA.
 	// Empty or "full" means a first review (or a fallback full-diff review).
 	ReviewKind       string          `json:"reviewKind,omitempty"`

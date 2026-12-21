@@ -20,6 +20,7 @@ RestartSec=5
 # Put GITHUB_APP_ID / GITHUB_APP_INSTALLATION_ID / GITHUB_APP_PRIVATE_KEY
 # (or GITHUB_TOKEN as a PAT fallback) and CURSOR_API_KEY here (chmod 600).
 # The diff budget is review.maxDiffBytes in the JSON config, not this env file.
+# Optional tracing: OTEL_EXPORTER_OTLP_ENDPOINT, AGENTFLOW_ENVIRONMENT (see docs/tracing.md).
 EnvironmentFile=-/etc/agentflow/orchestrator.env
 NoNewPrivileges=true
 ProtectSystem=strict

@@ -20,11 +20,14 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
 	"agent-gateway/internal/reviewer"
+	"agent-gateway/internal/telemetry"
 )
 
 var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -124,7 +127,20 @@ func (a *Activities) resolveDiffURL(request ReviewRequest) (string, bool, error)
 }
 
 // FetchDiff downloads the unified diff for a review request.
-func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (string, error) {
+func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (diff string, err error) {
+	c := activityCorr(ctx, corr(request))
+	telemetry.RecordAttemptStarted(ctx, "FetchDiff", c, attemptAttrs(ctx)...)
+	ctx, span := startSpanLinked(ctx, telemetry.SpanDiffFetch, request.TraceLink, c)
+	defer func() {
+		if err != nil {
+			telemetry.End(span, err, "")
+			telemetry.RecordAttemptFinished(ctx, "FetchDiff", telemetry.OutcomeFailed, telemetry.Classify(err, ""), c, attemptAttrs(ctx)...)
+			return
+		}
+		telemetry.End(span, nil, "")
+		telemetry.RecordAttemptFinished(ctx, "FetchDiff", "", "", c, attemptAttrs(ctx)...)
+	}()
+
 	diffURL, attachToken, err := a.resolveDiffURL(request)
 	if err != nil {
 		return "", err
@@ -166,6 +182,7 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (stri
 		}
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int(telemetry.AttrHTTPStatus, response.StatusCode))
 	if response.StatusCode != http.StatusOK {
 		err := fmt.Errorf("fetching diff from %s: HTTP %d", diffURL, response.StatusCode)
 		switch response.StatusCode {
@@ -181,6 +198,14 @@ func (a *Activities) FetchDiff(ctx context.Context, request ReviewRequest) (stri
 	if err != nil {
 		return "", err
 	}
+	truncated := int64(len(body)) > int64(a.Review.MaxDiffBytes)
+	span.SetAttributes(
+		attribute.Int(telemetry.AttrDiffBytes, len(body)),
+		attribute.Int(telemetry.AttrDiffFiles, diffFileCount(string(body))),
+		attribute.String(telemetry.AttrDiffSHA256, diffSHA256(string(body))),
+		attribute.Bool(telemetry.AttrDiffTruncated, truncated),
+		attribute.Bool(telemetry.AttrDiffOverBudget, truncated),
+	)
 	return string(body), nil
 }
 
@@ -242,8 +267,8 @@ type reviewerInput struct {
 
 // RunReviewAgent executes the configured reviewer command (the headless agent
 // CLI in production, the bundled mock here) and parses its JSON verdict.
-func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) (ReviewResult, error) {
-	result := ReviewResult{
+func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) (result ReviewResult, err error) {
+	result = ReviewResult{
 		Repo:           request.Repo,
 		PRNumber:       request.PRNumber,
 		HeadSHA:        request.HeadSHA,
@@ -253,6 +278,32 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		Model:          request.Model,
 		ApproveOnClean: request.ApproveOnClean,
 	}
+	c := activityCorr(ctx, corr(request))
+	attemptExtra := attemptAttrs(ctx)
+	if prev := previousAttemptOutcome(ctx); prev != "" {
+		attemptExtra = append(attemptExtra, attribute.String(telemetry.AttrPreviousOutcome, prev))
+	}
+	telemetry.RecordAttemptStarted(ctx, "RunReviewAgent", c, attemptExtra...)
+
+	timeout, _, _ := a.Review.Timeouts()
+	ctx, invoke := startSpanLinked(ctx, telemetry.SpanInvokeAgent, request.TraceLink, c,
+		attribute.String(telemetry.AttrGenAIOp, "invoke_agent"),
+		attribute.String(telemetry.AttrGenAIProvider, telemetry.ProviderCursor),
+		attribute.String(telemetry.AttrPromptHash, reviewer.PromptTemplateHash()),
+		attribute.String(telemetry.AttrPromptVersion, reviewer.PromptTemplateVersion),
+		attribute.String(telemetry.AttrReviewerVersion, telemetry.ServiceVersion),
+		attribute.String(telemetry.AttrConfigHash, a.Review.Hash()),
+		attribute.Int(telemetry.AttrReviewerTimeoutS, int(timeout.Seconds())),
+		attribute.Int(telemetry.AttrDiffBytes, len(request.Diff)),
+		attribute.String(telemetry.AttrDiffSHA256, diffSHA256(request.Diff)),
+	)
+	var stderrTail string
+	defer func() {
+		outcome := telemetry.OutcomeFor(err, stderrTail, result.Skipped, len(result.Findings), err == nil)
+		telemetry.SetOutcome(invoke, outcome, telemetry.Classify(err, stderrTail), result.Skipped)
+		telemetry.End(invoke, err, stderrTail)
+		telemetry.RecordAttemptFinished(ctx, "RunReviewAgent", outcome, telemetry.Classify(err, stderrTail), c, attemptExtra...)
+	}()
 
 	reviewDiff := request.Diff
 	if request.ReviewKind == ReviewKindDelta {
@@ -261,6 +312,7 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	if reason := diffOverBudget(reviewDiff, a.Review.MaxDiffBytes); reason != "" {
 		result.Skipped = reason
 		result.Summary = "Review skipped: " + result.Skipped
+		invoke.SetAttributes(attribute.Bool(telemetry.AttrDiffOverBudget, true))
 		return result, nil
 	}
 	if strings.TrimSpace(reviewDiff) == "" && request.ReviewKind != ReviewKindDelta {
@@ -273,19 +325,24 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	// review from a dead worker.
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	defer stopHeartbeat()
+	startedAt := time.Now()
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		n := 0
 		for {
 			select {
 			case <-heartbeatCtx.Done():
 				return
 			case <-ticker.C:
+				n++
 				activity.RecordHeartbeat(ctx, "reviewing")
+				telemetry.HeartbeatEvent(invoke, n, startedAt)
 			}
 		}
 	}()
 
+	_, prep := startSpan(ctx, telemetry.SpanReviewerPrepare, c)
 	payload := reviewerInput{
 		Repo:     request.Repo,
 		PRNumber: request.PRNumber,
@@ -305,10 +362,12 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		}
 	}
 	input, err := json.Marshal(payload)
+	telemetry.End(prep, err, "")
 	if err != nil {
 		return result, err
 	}
 
+	ctx, sub := startSpan(ctx, telemetry.SpanReviewerSubproc, c)
 	cmd := exec.CommandContext(ctx, a.Review.ReviewerCommand[0], a.Review.ReviewerCommand[1:]...)
 	cmd.Stdin = bytes.NewReader(input)
 	var extraEnv []string
@@ -321,7 +380,7 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
 	}
 	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...).
-	cmd.Env = reviewer.IsolatedEnv(extraEnv...)
+	cmd.Env = telemetry.ChildEnv(reviewer.IsolatedEnv(extraEnv...), ctx, "cursor-reviewer")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// SIGTERM first so cursor-reviewer can tear down the CLI process group;
 	// WaitDelay then escalates to SIGKILL of the reviewer itself.
@@ -335,47 +394,74 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	var stderr bytes.Buffer
 	cmd.Stderr = io.MultiWriter(os.Stderr, &tailBuffer{buf: &stderr, max: 2048})
 	output, err := cmd.Output()
+	stderrTail = stderr.String()
+	if cmd.Process != nil {
+		sub.SetAttributes(attribute.Int(telemetry.AttrProcessPID, cmd.Process.Pid))
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		sub.SetAttributes(attribute.Int(telemetry.AttrProcessExit, exitErr.ExitCode()))
+		class := "agent_failed"
+		switch exitErr.ExitCode() {
+		case ReviewerExitBadInput:
+			class = "bad_input"
+		case ReviewerExitInvalidOutput:
+			class = "invalid_output"
+		}
+		if ctx.Err() != nil {
+			class = "killed"
+		}
+		sub.SetAttributes(
+			attribute.String(telemetry.AttrReviewerExitClass, class),
+			attribute.String(telemetry.AttrReviewerStderr, telemetry.SafeStderr(stderrTail)),
+		)
+	} else if err == nil {
+		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "ok"), attribute.Int(telemetry.AttrProcessExit, 0))
+	}
+	telemetry.End(sub, err, stderrTail)
 	if err != nil {
-		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && ctx.Err() == nil {
 			switch exitErr.ExitCode() {
 			case ReviewerExitBadInput, ReviewerExitInvalidOutput:
 				// Permanent: retrying the same diff will not fix the input or
 				// the reviewer's configuration, so fail fast.
 				return result, temporal.NewNonRetryableApplicationError(
-					fmt.Sprintf("reviewer exited %d: %s", exitErr.ExitCode(), strings.TrimSpace(stderr.String())),
+					fmt.Sprintf("reviewer exited %d: %s", exitErr.ExitCode(), telemetry.SafeStderr(strings.TrimSpace(stderrTail))),
 					"ReviewerPermanentError", err)
 			}
 		}
-		return result, fmt.Errorf("reviewer command failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+		return result, fmt.Errorf("reviewer command failed: %w (stderr: %s)", err, telemetry.SafeStderr(strings.TrimSpace(stderrTail)))
 	}
 
+	_, parse := startSpan(ctx, telemetry.SpanReviewerParse, c, attribute.String(telemetry.AttrParseStage, "envelope"))
 	var verdict struct {
 		Summary  string          `json:"summary"`
 		Findings []ReviewFinding `json:"findings"`
 	}
 	if err := json.Unmarshal(output, &verdict); err != nil {
+		parse.SetAttributes(attribute.String(telemetry.AttrParseStage, "envelope"))
+		telemetry.End(parse, err, "")
 		return result, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("reviewer produced invalid JSON: %v (output: %.200s)", err, output),
+			fmt.Sprintf("reviewer produced invalid JSON: %v", err),
 			"ReviewerInvalidJSON", err)
 	}
 	result.Summary = verdict.Summary
 	if verdict.Findings != nil {
 		result.Findings = verdict.Findings
 	}
-	return result, nil
-}
-
-// PostReview delivers the result to the configured sink.
-func (a *Activities) PostReview(ctx context.Context, result ReviewResult) error {
-	switch a.Review.Sink.Type {
-	case "file":
-		return a.postToFile(result)
-	case "github":
-		return a.postToGitHub(ctx, result)
-	default:
-		return fmt.Errorf("unknown sink type %q", a.Review.Sink.Type)
+	parse.SetAttributes(
+		attribute.String(telemetry.AttrParseStage, "validate"),
+		attribute.Int(telemetry.AttrFindingsCount, len(result.Findings)),
+	)
+	for _, f := range result.Findings {
+		parse.AddEvent("agentflow.finding", trace.WithAttributes(
+			attribute.String("agentflow.finding.file", f.File),
+			attribute.Int("agentflow.finding.line", f.Line),
+			attribute.String("agentflow.finding.severity", f.Severity),
+		))
 	}
+	telemetry.End(parse, nil, "")
+	return result, nil
 }
 
 func (a *Activities) postToFile(result ReviewResult) error {
@@ -468,6 +554,37 @@ func (a *Activities) syncGitHubApproval(ctx context.Context, gh *GitHubClient, r
 		log.Printf("[orchestrator] dismissed approval %d on %s#%d [%s]: %s", review.ID, result.Repo, result.PRNumber, result.LabelKey, message)
 	}
 	return nil
+}
+
+func (a *Activities) PostReview(ctx context.Context, result ReviewResult) (err error) {
+	req := ReviewRequest{Repo: result.Repo, PRNumber: result.PRNumber, HeadSHA: result.HeadSHA, LabelKey: result.LabelKey, Label: result.Label, Model: result.Model}
+	c := activityCorr(ctx, corr(req))
+	telemetry.RecordAttemptStarted(ctx, "PostReview", c, attemptAttrs(ctx)...)
+	ctx, span := startSpan(ctx, telemetry.SpanCommentUpsert, c,
+		attribute.String(telemetry.AttrSink, a.Review.Sink.Type),
+		attribute.String(telemetry.AttrCommentMarker, MarkerFor(result.LabelKey)),
+	)
+	defer func() {
+		outcome := telemetry.OutcomeFor(err, "", result.Skipped, len(result.Findings), err == nil)
+		if err == nil {
+			telemetry.RecordCycleFinished(ctx, c, outcome, "", attribute.Int(telemetry.AttrFindingsCount, len(result.Findings)))
+		}
+		telemetry.End(span, err, "")
+		telemetry.RecordAttemptFinished(ctx, "PostReview", outcome, telemetry.Classify(err, ""), c, attemptAttrs(ctx)...)
+	}()
+	switch a.Review.Sink.Type {
+	case "file":
+		span.SetAttributes(attribute.String(telemetry.AttrCommentAction, "created"))
+		return a.postToFile(result)
+	case "github":
+		e := a.postToGitHub(ctx, result)
+		if e == nil {
+			span.SetAttributes(attribute.String(telemetry.AttrCommentAction, "upserted"))
+		}
+		return e
+	default:
+		return fmt.Errorf("unknown sink type %q", a.Review.Sink.Type)
+	}
 }
 
 // Reviewer exit codes with permanent meaning (see cmd/cursor-reviewer).

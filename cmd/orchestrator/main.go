@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/worker"
 
 	"agent-gateway/internal/orchestrator"
+	"agent-gateway/internal/telemetry"
 )
 
 func runOperator(cfg *orchestrator.Config, c client.Client, args orchestrator.Args) int {
@@ -71,9 +72,20 @@ func main() {
 		log.Fatalf("[orchestrator] fatal: %v", err)
 	}
 
+	tel := telemetry.Init(context.Background(), telemetry.Options{
+		ServiceName: "orchestrator",
+		Enabled:     cfg.Tracing.Enabled,
+		Endpoint:    cfg.Tracing.OTLPEndpoint,
+		Protocol:    cfg.Tracing.Protocol,
+		Environment: cfg.Tracing.Environment,
+		RunKind:     cfg.Tracing.RunKind,
+	})
+	defer tel.Shutdown(5 * time.Second)
+
 	temporalClient, err := client.Dial(client.Options{
-		HostPort:  cfg.Temporal.HostPort,
-		Namespace: cfg.Temporal.Namespace,
+		HostPort:     cfg.Temporal.HostPort,
+		Namespace:    cfg.Temporal.Namespace,
+		Interceptors: telemetry.WithClientInterceptors(nil),
 	})
 	if err != nil {
 		log.Fatalf("[orchestrator] cannot reach Temporal at %s: %v (is the server running?)", cfg.Temporal.HostPort, err)
