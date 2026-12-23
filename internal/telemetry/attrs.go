@@ -119,8 +119,9 @@ const (
 	ForgeGitHub = "github"
 	ForgeOrigin = "origin"
 
-	AgentName      = "agentflow-reviewer"
-	ProviderCursor = "cursor"
+	AgentName           = "agentflow-reviewer"
+	ProviderCursor      = "cursor"
+	ProviderAntigravity = "antigravity"
 
 	OutcomeReviewed      = "reviewed"
 	OutcomeReviewedClean = "reviewed_clean"

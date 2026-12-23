@@ -23,6 +23,12 @@
 #      (CURSOR_API_KEY runs the cursor-reviewer. GitHub App credentials, or
 #      GITHUB_TOKEN with `repo` scope, are used for diffs, comments and the
 #      pr-poller. Installation tokens list repos via /installation/repositories.)
+#      Optional Antigravity reviewer: after a one-time interactive `agy` login,
+#        tar -C "$HOME/.gemini" -czf /tmp/gemini.tgz .
+#        kubectl -n agent-gateway create secret generic antigravity-auth \
+#          --from-file=gemini.tgz=/tmp/gemini.tgz
+#      or set GEMINI_API_KEY in orchestrator-tokens. Then label PRs
+#      agentic-review-antigravity.
 #   2. kubectl -n agent-gateway create configmap orchestrator-config \
 #        --from-file=config.json=deploy/k8s/orchestrator.config.json
 #   3. Set the image below, then: kubectl apply -f deploy/k8s/orchestrator.yaml
@@ -78,6 +84,14 @@ spec:
             # review.reviewerTimeout from the config (default 12m).
             - name: CURSOR_REVIEW_TIMEOUT
               value: 12m
+            # Optional Antigravity auth. Consumer accounts mount a copy of
+            # ~/.gemini (see README). GEMINI_API_KEY can instead live in
+            # orchestrator-tokens. Existing deploys keep working if the
+            # Secret is absent because the volume is optional.
+            - name: ANTIGRAVITY_AUTH_DIR
+              value: /var/run/antigravity-auth
+            - name: ANTIGRAVITY_AGENT_BIN
+              value: /usr/local/bin/agy
             # Tracing is a no-op until OTEL_EXPORTER_OTLP_ENDPOINT is set.
             # After applying deploy/k8s/otel-collector.yaml:
             # - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -100,6 +114,9 @@ spec:
               readOnly: true
             - name: data
               mountPath: /data
+            - name: antigravity-auth
+              mountPath: /var/run/antigravity-auth
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -125,6 +142,10 @@ spec:
             name: orchestrator-config
         - name: data
           emptyDir: {}
+        - name: antigravity-auth
+          secret:
+            secretName: antigravity-auth
+            optional: true
 ---
 apiVersion: v1
 kind: Service

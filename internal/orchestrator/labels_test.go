@@ -41,6 +41,23 @@ func TestLabelModelOverrides(t *testing.T) {
 	require.Equal(t, "m-claude", cfg.Review.Labels[1].Model)
 }
 
+func TestLabelReviewerCommandOverrideAndFallback(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["/app/cursor-reviewer"],
+		"labels":[
+			{"label":"agentic-review-default","key":"default"},
+			{"label":"agentic-review-antigravity","key":"antigravity","model":"gemini-3.1-pro-high","reviewerCommand":["/app/antigravity-reviewer"]}
+		]}}`))
+	require.NoError(t, err)
+	require.Equal(t, []string{"/app/cursor-reviewer"}, cfg.Review.ReviewerCommandFor("default"))
+	require.Equal(t, []string{"/app/cursor-reviewer"}, cfg.Review.ReviewerCommandFor("claude"))
+	require.Equal(t, []string{"/app/antigravity-reviewer"}, cfg.Review.ReviewerCommandFor("antigravity"))
+	require.Empty(t, cfg.Review.Labels[0].ReviewerCommand)
+	require.Equal(t, []string{"/app/antigravity-reviewer"}, cfg.Review.Labels[1].ReviewerCommand)
+
+	_, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"labels":[{"label":"agentic-review-antigravity","key":"antigravity","reviewerCommand":["  "]}]}}`))
+	require.Error(t, err)
+}
+
 func TestLabelRulesRejectInvalid(t *testing.T) {
 	for _, labels := range []string{
 		`[{"label":"","key":"a"}]`,
@@ -172,4 +189,29 @@ func TestRunReviewAgentPassesPerWorkflowModel(t *testing.T) {
 	require.Equal(t, "claude-opus-5-5-high|claude-opus-5-5-high", res.Summary)
 	require.Equal(t, "claude", res.LabelKey)
 	require.Equal(t, "claude-opus-5-5-high", res.Model)
+}
+
+func TestRunReviewAgentUsesLabelReviewerCommand(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	a := &Activities{Review: ReviewConfig{
+		MaxDiffBytes:    1000,
+		ReviewerCommand: []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"default-cmd","findings":[]}'`},
+		Labels: []LabelRule{
+			{Label: LabelDefault, Key: "default"},
+			{Label: "agentic-review-antigravity", Key: "antigravity", ReviewerCommand: []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"agy-cmd","findings":[]}'`}},
+		},
+	}}
+	env.RegisterActivity(a)
+
+	v, err := env.ExecuteActivity(a.RunReviewAgent, ReviewRequest{Repo: "o/r", PRNumber: 1, Diff: "+x", LabelKey: "default"})
+	require.NoError(t, err)
+	var res ReviewResult
+	require.NoError(t, v.Get(&res))
+	require.Equal(t, "default-cmd", res.Summary)
+
+	v, err = env.ExecuteActivity(a.RunReviewAgent, ReviewRequest{Repo: "o/r", PRNumber: 1, Diff: "+x", LabelKey: "antigravity"})
+	require.NoError(t, err)
+	require.NoError(t, v.Get(&res))
+	require.Equal(t, "agy-cmd", res.Summary)
 }

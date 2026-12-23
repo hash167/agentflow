@@ -21,6 +21,10 @@ type LabelRule struct {
 	// ApproveOnClean overrides review.approveOnClean for this label when set.
 	// Nil means inherit the global setting.
 	ApproveOnClean *bool `json:"approveOnClean,omitempty"`
+	// ReviewerCommand, when set, overrides review.reviewerCommand for this
+	// label so one deployment can route different labels to different
+	// reviewer binaries (for example Cursor vs Antigravity).
+	ReviewerCommand []string `json:"reviewerCommand,omitempty"`
 }
 
 const (
@@ -68,6 +72,11 @@ func resolveLabelRules(rules []LabelRule, defaultModel string) ([]LabelRule, err
 		envName := "CURSOR_REVIEW_MODEL_" + strings.ToUpper(strings.ReplaceAll(r.Key, "-", "_"))
 		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			r.Model = v
+		}
+		if cmd := trimCommand(r.ReviewerCommand); len(r.ReviewerCommand) > 0 && len(cmd) == 0 {
+			return nil, fmt.Errorf("review.labels: reviewerCommand for key %q must name a binary", r.Key)
+		} else {
+			r.ReviewerCommand = cmd
 		}
 		if r.Model == "" {
 			r.Model = defaultModel
@@ -138,6 +147,35 @@ func (c ReviewConfig) EffectiveApproveOnClean(labelKey string) bool {
 		}
 	}
 	return c.ApproveOnClean
+}
+
+func trimCommand(cmd []string) []string {
+	if len(cmd) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cmd))
+	for _, part := range cmd {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		out = append(out, part)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ReviewerCommandFor returns the reviewer argv for a label key. A non-empty
+// LabelRule.ReviewerCommand wins; otherwise review.reviewerCommand is used.
+func (c ReviewConfig) ReviewerCommandFor(labelKey string) []string {
+	for _, r := range c.Labels {
+		if r.Key == labelKey && len(r.ReviewerCommand) > 0 {
+			return r.ReviewerCommand
+		}
+	}
+	return c.ReviewerCommand
 }
 
 var modelMarkerRe = regexp.MustCompile(`<!-- agentflow-model: ([^ ]+) -->`)

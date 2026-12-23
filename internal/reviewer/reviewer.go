@@ -119,7 +119,7 @@ func envOr(name, fallback string) string {
 }
 
 // IsolatedEnv returns a subprocess environment that keeps only the variables
-// the Cursor CLI and reviewer need. Orchestrator secrets such as GITHUB_TOKEN
+// the reviewer CLIs need. Orchestrator secrets such as GITHUB_TOKEN
 // and WEBHOOK_TOKEN are omitted so a prompt-injected diff cannot leak them.
 func IsolatedEnv(extra ...string) []string {
 	keepExact := map[string]struct{}{
@@ -130,10 +130,12 @@ func IsolatedEnv(extra ...string) []string {
 		"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
 		"NODE_EXTRA_CA_CERTS": {}, "XDG_RUNTIME_DIR": {},
 		"CURSOR_API_KEY": {}, "CURSOR_AGENT_BIN": {},
+		"GEMINI_API_KEY": {}, "GOOGLE_GEMINI_BASE_URL": {},
+		"ANTIGRAVITY_AUTH_DIR": {}, "ANTIGRAVITY_AGENT_BIN": {},
 		"AGENTFLOW_GATEWAY_URL": {}, "GATEWAY_REVIEWER_KEY": {},
 		"TRACEPARENT": {}, "TRACESTATE": {},
 	}
-	keepPrefix := []string{"CURSOR_", "LC_", "XDG_", "OTEL_"}
+	keepPrefix := []string{"CURSOR_", "ANTIGRAVITY_", "AGY_", "LC_", "XDG_", "OTEL_"}
 	var out []string
 	index := map[string]int{}
 	add := func(kv string) {

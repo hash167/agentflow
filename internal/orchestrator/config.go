@@ -50,6 +50,7 @@ type ReviewConfig struct {
 	// Labels gate reviews: only PRs with one of these labels are reviewed,
 	// once per (head SHA, model) per label. Default: agentic-review-default
 	// (default model) and agentic-review-claude (DefaultClaudeModel).
+	// A label may set reviewerCommand to override ReviewerCommand.
 	Labels []LabelRule `json:"labels,omitempty"`
 	// DefaultModel is the model for rules without one; empty falls back to
 	// $CURSOR_REVIEW_MODEL, then grok-4.7.

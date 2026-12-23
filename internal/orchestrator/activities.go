@@ -368,19 +368,29 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	}
 
 	ctx, sub := startSpan(ctx, telemetry.SpanReviewerSubproc, c)
-	cmd := exec.CommandContext(ctx, a.Review.ReviewerCommand[0], a.Review.ReviewerCommand[1:]...)
+	reviewerCmd := a.Review.ReviewerCommandFor(request.LabelKey)
+	if len(reviewerCmd) == 0 {
+		return result, temporal.NewNonRetryableApplicationError("reviewer command is empty", "ReviewerPermanentError", nil)
+	}
+	cmd := exec.CommandContext(ctx, reviewerCmd[0], reviewerCmd[1:]...)
 	cmd.Stdin = bytes.NewReader(input)
 	var extraEnv []string
 	if a.Review.ReviewerTimeout != "" {
 		// Config wins over the pod env so one file controls both timeouts.
-		extraEnv = append(extraEnv, "CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
+		extraEnv = append(extraEnv,
+			"CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout,
+			"ANTIGRAVITY_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout,
+		)
 	}
 	if request.Model != "" {
 		// Per-workflow model (also in the stdin payload).
-		extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
+		extraEnv = append(extraEnv,
+			"CURSOR_REVIEW_MODEL="+request.Model,
+			"ANTIGRAVITY_REVIEW_MODEL="+request.Model,
+		)
 	}
 	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...).
-	cmd.Env = telemetry.ChildEnv(reviewer.IsolatedEnv(extraEnv...), ctx, "cursor-reviewer")
+	cmd.Env = telemetry.ChildEnv(reviewer.IsolatedEnv(extraEnv...), ctx, filepath.Base(reviewerCmd[0]))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// SIGTERM first so cursor-reviewer can tear down the CLI process group;
 	// WaitDelay then escalates to SIGKILL of the reviewer itself.
