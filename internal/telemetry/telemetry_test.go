@@ -12,6 +12,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.temporal.io/sdk/temporal"
 )
 
 func installRecorder(t *testing.T) *tracetest.SpanRecorder {
@@ -212,6 +213,7 @@ func TestSanitizeDropsBlockedKeys(t *testing.T) {
 
 func TestClassifyTaxonomy(t *testing.T) {
 	require.Equal(t, ClassUsageLimit, Classify(errors.New("agent failed: usage limit reached for opus"), ""))
+	require.Equal(t, ClassUsageLimit, Classify(temporal.NewNonRetryableApplicationError("reviewer usage limit", "ReviewerUsageLimit", errors.New("exit 4")), ""))
 	require.Equal(t, ClassTimeoutReviewer, Classify(context.DeadlineExceeded, ""))
 	require.Equal(t, ClassDiffFetch, Classify(errors.New("fetching diff from https://api.github.com/repos/o/r/pulls/1: HTTP 404"), ""))
 	require.Equal(t, ClassParseEnvelope, Classify(errors.New("CLI did not print a JSON result envelope"), ""))

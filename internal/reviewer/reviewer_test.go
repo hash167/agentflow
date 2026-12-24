@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +57,17 @@ func TestIsolatedEnvDropsOrchestratorSecrets(t *testing.T) {
 	require.NotContains(t, joined, "GITHUB_APP_PRIVATE_KEY=")
 	require.Contains(t, joined, "CURSOR_API_KEY=cursor-key")
 	require.Contains(t, joined, "CURSOR_REVIEW_MODEL=grok-4.7")
+}
+
+func TestIsolatedEnvPreservesNodeOptions(t *testing.T) {
+	t.Setenv("NODE_OPTIONS", "--max-old-space-size=512")
+	t.Setenv("GITHUB_TOKEN", "gh-secret")
+	t.Setenv("UNRELATED_SECRET", "nope")
+	env := IsolatedEnv()
+	joined := strings.Join(env, "\n")
+	require.Contains(t, joined, "NODE_OPTIONS=--max-old-space-size=512")
+	require.NotContains(t, joined, "GITHUB_TOKEN=")
+	require.NotContains(t, joined, "UNRELATED_SECRET=")
 	t.Setenv("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	env = IsolatedEnv()
 	joined = strings.Join(env, "\n")
@@ -180,6 +193,44 @@ func TestRunAgentFailureExits1(t *testing.T) {
 	bin, _ := fakeAgent(t, "", 1)
 	code, _, _ := runWith(t, bin, sampleInput)
 	require.Equal(t, ExitAgentFailed, code)
+}
+
+func TestRunUsageLimitOnStderrExits4(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	script := "#!/bin/sh\necho 'usage limit reached for claude-opus' >&2\nexit 1\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
+	code, _, stderr := runWith(t, bin, sampleInput)
+	require.Equal(t, ExitUsageLimit, code, stderr)
+}
+
+func TestRunUsageLimitCLIErrorResultExits4(t *testing.T) {
+	bin, _ := fakeAgent(t, `{"type":"result","subtype":"error","is_error":true,"result":"You've hit your usage limit for this model"}`, 0)
+	code, _, stderr := runWith(t, bin, sampleInput)
+	require.Equal(t, ExitUsageLimit, code, stderr)
+}
+
+func TestRunReapsGrandchildProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	bin := filepath.Join(dir, "agent")
+	script := "#!/bin/sh\nsleep 60 &\necho $! > " + pidFile + "\nexit 1\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
+	code, _, _ := runWith(t, bin, sampleInput)
+	require.Equal(t, ExitAgentFailed, code)
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, err)
+	require.Greater(t, pid, 0)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("grandchild pid %d still alive after reviewer exit", pid)
 }
 
 func TestRunBadInputExits2(t *testing.T) {

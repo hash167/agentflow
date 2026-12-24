@@ -34,6 +34,9 @@ type PollerConfig struct {
 	// MinRateRemaining stops listing when GitHub's remaining quota drops
 	// below this value (default 100).
 	MinRateRemaining int `json:"minRateRemaining,omitempty"`
+	// UsageLimitCooldown is how long the poller skips launching reviews for a
+	// model/backend after a ReviewerUsageLimit failure. Default "1h".
+	UsageLimitCooldown string `json:"usageLimitCooldown,omitempty"`
 }
 
 func (p PollerConfig) IntervalDuration() (time.Duration, error) {
@@ -84,6 +87,9 @@ type PollSummary struct {
 	Targets   int      `json:"targets"`   // (PR, label) pairs considered
 	Triggered []string `json:"triggered"`
 	Unchanged int      `json:"unchanged"`
+	// SkippedUsageLimit is how many targets were not launched because their
+	// model/backend is inside a usage-limit cooldown.
+	SkippedUsageLimit int `json:"skippedUsageLimit,omitempty"`
 }
 
 // ListOpenPRsResult is returned by the ListOpenPRs activity.
@@ -163,14 +169,27 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 		todo := TargetsNeedingReview(listed.Targets, last, listed.MaxDiffBytes)
 		summary.Unchanged = len(listed.Targets) - len(todo)
 		if len(todo) > 0 {
-			if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, todo).Get(ctx, &summary.Triggered); err != nil {
+			var cooldowns map[string]ModelCooldown
+			if err := workflow.ExecuteActivity(actx, a.UsageLimitCooldowns, listed.Targets).Get(ctx, &cooldowns); err != nil {
 				return summary, err
+			}
+			launch, skipped := SplitTargetsByCooldown(todo, cooldowns)
+			for _, s := range skipped {
+				summary.SkippedUsageLimit += s.Count
+				workflow.GetLogger(ctx).Info("pr-poller skip usage-limit cooldown",
+					"backend", s.Backend, "model", s.Model, "cooldownRemaining", s.Remaining.String(), "skippedPRs", s.Count)
+			}
+			if len(launch) > 0 {
+				if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, launch).Get(ctx, &summary.Triggered); err != nil {
+					return summary, err
+				}
 			}
 		}
 	}
 	workflow.GetLogger(ctx).Info("pr-poller run",
 		"repos", len(summary.Repos), "openPRs", summary.OpenPRs, "unlabeled", summary.Unlabeled, "targets", summary.Targets,
-		"triggered", strings.Join(summary.Triggered, ","), "unchanged", summary.Unchanged)
+		"triggered", strings.Join(summary.Triggered, ","), "unchanged", summary.Unchanged,
+		"skippedUsageLimit", summary.SkippedUsageLimit)
 	return summary, nil
 }
 
@@ -518,7 +537,11 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 		return nil, temporal.NewNonRetryableApplicationError("StartReviewTargets needs a Temporal client", "NoTemporalClient", nil)
 	}
 	started = []string{}
-	for _, t := range targets {
+	cooldowns := a.activeCooldowns(ctx, targets)
+	launch, skipped := SplitTargetsByCooldown(targets, cooldowns)
+	logCooldownSkips(ctx, skipped)
+
+	startOne := func(t ReviewTarget) error {
 		tc := corrTarget(t)
 		sctx, span := startSpan(ctx, telemetry.SpanStartTarget, tc)
 		request := reviewRequestForTarget(a.apiBase(), t)
@@ -530,17 +553,58 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 		startErr := StartReview(telemetry.WithoutSpan(sctx), a.Temporal, a.TaskQueue, t.Key(), request)
 		if startErr != nil {
 			telemetry.End(span, startErr, "")
-			return started, startErr
+			return startErr
 		}
 		span.End()
 		started = append(started, fmt.Sprintf("%s#%d:%s@%.7s(%s)", t.Repo, t.PRNumber, t.LabelKey, t.HeadSHA, t.Model))
+		return nil
+	}
+
+	// Launch one review per model/backend first. Usage-limit failures return
+	// in a few seconds; if the probe sees one, skip the rest of that batch
+	// instead of starting every labeled PR.
+	grouped := map[string][]ReviewTarget{}
+	var order []string
+	for _, t := range launch {
+		key := cooldownKey(targetBackend(t), t.Model)
+		if _, ok := grouped[key]; !ok {
+			order = append(order, key)
+		}
+		grouped[key] = append(grouped[key], t)
+	}
+	for _, key := range order {
+		group := grouped[key]
+		if cd, blocked := cooldowns[key]; blocked {
+			logCooldownSkips(ctx, []CooldownSkip{{Backend: cd.Backend, Model: cd.Model, Remaining: cd.Remaining, Count: len(group)}})
+			continue
+		}
+		if err := startOne(group[0]); err != nil {
+			return started, err
+		}
+		if len(group) == 1 {
+			continue
+		}
+		if a.probeUsageLimit(ctx, group[0]) {
+			skip := CooldownSkip{Backend: targetBackend(group[0]), Model: group[0].Model, Remaining: usageLimitProbeTimeout, Count: len(group) - 1}
+			if cooldown, err := a.Poller.UsageLimitCooldownDuration(); err == nil {
+				skip.Remaining = cooldown
+			}
+			logCooldownSkips(ctx, []CooldownSkip{skip})
+			cooldowns[key] = ModelCooldown{Backend: skip.Backend, Model: skip.Model, Remaining: skip.Remaining}
+			continue
+		}
+		for _, t := range group[1:] {
+			if err := startOne(t); err != nil {
+				return started, err
+			}
+		}
 	}
 	return started, nil
 }
 
 // StartReview signal-with-starts a review workflow; a running execution gets
 // the request as a new-push signal instead of a duplicate run.
-func StartReview(ctx context.Context, c client.Client, taskQueue, workflowID string, request ReviewRequest) error {
+func StartReview(ctx context.Context, c TemporalClient, taskQueue, workflowID string, request ReviewRequest) error {
 	_, err := c.SignalWithStartWorkflow(ctx, workflowID, SignalNewPush, request,
 		client.StartWorkflowOptions{
 			ID:                    workflowID,

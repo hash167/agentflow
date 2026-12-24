@@ -25,13 +25,14 @@ import (
 	"agent-gateway/internal/telemetry"
 )
 
-// Exit codes. The orchestrator treats ExitInvalidOutput and ExitBadInput as
-// permanent (non-retryable) failures.
+// Exit codes. The orchestrator treats ExitInvalidOutput, ExitBadInput and
+// ExitUsageLimit as permanent (non-retryable) failures.
 const (
 	ExitOK            = 0
 	ExitAgentFailed   = 1 // CLI crashed, timed out or returned is_error: retryable
 	ExitBadInput      = 2 // bad stdin / missing configuration: permanent
 	ExitInvalidOutput = 3 // the model did not produce a valid verdict: permanent
+	ExitUsageLimit    = 4 // provider usage/quota/credit limit: permanent until cooldown
 )
 
 // Input is the reviewer contract's stdin payload.
@@ -128,7 +129,7 @@ func IsolatedEnv(extra ...string) []string {
 		"SSL_CERT_FILE": {}, "SSL_CERT_DIR": {}, "CURL_CA_BUNDLE": {},
 		"HTTP_PROXY": {}, "HTTPS_PROXY": {}, "NO_PROXY": {},
 		"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
-		"NODE_EXTRA_CA_CERTS": {}, "XDG_RUNTIME_DIR": {},
+		"NODE_EXTRA_CA_CERTS": {}, "NODE_OPTIONS": {}, "XDG_RUNTIME_DIR": {},
 		"CURSOR_API_KEY": {}, "CURSOR_AGENT_BIN": {},
 		"AGENTFLOW_GATEWAY_URL": {}, "GATEWAY_REVIEWER_KEY": {},
 		"TRACEPARENT": {}, "TRACESTATE": {},
@@ -581,8 +582,9 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	var out bytes.Buffer
+	var errTail bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = stderr
+	cmd.Stderr = io.MultiWriter(stderr, &errTail)
 
 	started := time.Now()
 	logf("running %s --model %s (gateway=%v, timeout=%s)", filepath.Base(cfg.AgentBin), cfg.Model, gateway, cfg.Timeout)
@@ -590,19 +592,29 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	elapsed := time.Since(started).Round(time.Millisecond)
 	if cmd.Process != nil {
 		sub.SetAttributes(attribute.Int(telemetry.AttrProcessPID, cmd.Process.Pid))
+		// Reap the CLI process group so a fast-failing Node.js cursor-agent
+		// cannot leave grandchildren behind after the direct child exits.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+	stderrTail := errTail.String()
 	if runCtx.Err() == context.DeadlineExceeded {
 		logf("agent timed out after %s", cfg.Timeout)
 		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "killed"))
-		telemetry.End(sub, runCtx.Err(), "")
+		telemetry.End(sub, runCtx.Err(), stderrTail)
 		return finish(ExitAgentFailed, runCtx.Err())
 	}
 	if runErr != nil {
 		logf("agent failed after %s: %v", elapsed, runErr)
-		class := telemetry.Classify(runErr, "")
-		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "agent_failed"), attribute.String(telemetry.AttrErrorClass, class))
-		telemetry.End(sub, runErr, "")
-		return finish(ExitAgentFailed, runErr)
+		class := telemetry.Classify(runErr, stderrTail+"\n"+out.String())
+		exitClass := "agent_failed"
+		code := ExitAgentFailed
+		if class == telemetry.ClassUsageLimit {
+			exitClass = "usage_limit"
+			code = ExitUsageLimit
+		}
+		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, exitClass), attribute.String(telemetry.AttrErrorClass, class))
+		telemetry.End(sub, runErr, stderrTail)
+		return finish(code, runErr)
 	}
 	sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "ok"), attribute.Int(telemetry.AttrProcessExit, 0))
 	telemetry.End(sub, nil, "")
@@ -630,9 +642,13 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	)
 	if env.IsError {
 		err := fmt.Errorf("CLI reported an error result: %s", telemetry.Truncate(telemetry.Redact(env.Result), 300))
-		parse.SetAttributes(attribute.String(telemetry.AttrErrorClass, telemetry.Classify(err, "")))
+		class := telemetry.Classify(err, stderrTail)
+		parse.SetAttributes(attribute.String(telemetry.AttrErrorClass, class))
 		telemetry.End(parse, err, "")
 		logf("CLI reported an error result")
+		if class == telemetry.ClassUsageLimit {
+			return finish(ExitUsageLimit, err)
+		}
 		return finish(ExitAgentFailed, err)
 	}
 	text := env.Result

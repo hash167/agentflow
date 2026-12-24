@@ -64,6 +64,8 @@ func Classify(err error, stderr string) string {
 			return ClassCLIError
 		case "ReviewerInvalidJSON":
 			return ClassParseEnvelope
+		case "ReviewerUsageLimit":
+			return ClassUsageLimit
 		case "GitHubPermanentError", "MissingGitHubToken":
 			return ClassPostGitHub
 		}
@@ -95,6 +97,8 @@ func Classify(err error, stderr string) string {
 				return ClassParseEnvelope
 			}
 			return ClassParseVerdict
+		case 4:
+			return ClassUsageLimit
 		}
 	}
 

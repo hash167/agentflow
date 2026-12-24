@@ -98,7 +98,7 @@ func (r ReviewConfig) Timeouts() (reviewer, activity time.Duration, err error) {
 // RunReviewAgent StartToClose clock only starts once a slot picks them up).
 type WorkerConfig struct {
 	// MaxConcurrentActivities bounds concurrently executing activities
-	// (FetchDiff, RunReviewAgent, PostReview, poller activities). Default 4.
+	// (FetchDiff, RunReviewAgent, PostReview, poller activities). Default 2.
 	MaxConcurrentActivities int `json:"maxConcurrentActivities"`
 	// MaxConcurrentWorkflowTasks bounds concurrent workflow tasks; 0 keeps the
 	// SDK default. Workflow tasks are cheap, so this rarely needs changing.
@@ -135,7 +135,7 @@ func LoadConfig(path string) (*Config, error) {
 		Webhook:  WebhookConfig{Host: "127.0.0.1", Port: 4819},
 		Review:   ReviewConfig{MaxDiffBytes: DefaultMaxDiffBytes, Sink: SinkConfig{Type: "file", Dir: "./reviews"}},
 		Worker:   WorkerConfig{MaxConcurrentActivities: DefaultMaxConcurrentActivities},
-		Poller:   PollerConfig{ScheduleID: "pr-poller", Interval: "15m", Owner: "hash167", IncludeDrafts: true},
+		Poller:   PollerConfig{ScheduleID: "pr-poller", Interval: "15m", Owner: "hash167", IncludeDrafts: true, UsageLimitCooldown: "1h"},
 	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
@@ -173,6 +173,12 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Worker.MaxConcurrentActivities == 0 {
 		cfg.Worker.MaxConcurrentActivities = DefaultMaxConcurrentActivities
 	}
+	if cfg.Poller.UsageLimitCooldown == "" {
+		cfg.Poller.UsageLimitCooldown = "1h"
+	}
+	if _, err := cfg.Poller.UsageLimitCooldownDuration(); err != nil {
+		return nil, err
+	}
 	if cfg.Poller.Enabled {
 		if _, err := cfg.Poller.IntervalDuration(); err != nil {
 			return nil, err
@@ -184,7 +190,7 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-const DefaultMaxConcurrentActivities = 4
+const DefaultMaxConcurrentActivities = 2
 
 // WorkerOptions turns the worker config into Temporal worker options.
 func WorkerOptions(cfg WorkerConfig) worker.Options {

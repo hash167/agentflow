@@ -28,7 +28,7 @@
 #   3. Set the image below, then: kubectl apply -f deploy/k8s/orchestrator.yaml
 #   4. review.maxDiffBytes is read only at process start. After changing it,
 #      replace ConfigMap orchestrator-config and restart this Deployment.
-#      Leave worker.maxConcurrentActivities and the 12m/15m timeouts alone.
+#      Leave worker.maxConcurrentActivities (default 2) and the 12m/15m timeouts alone.
 #      No env var overrides the byte budget.
 #   A manual poll is `orchestrator trigger-poller` inside this container
 #   (overlap Skip). `trigger-poller retry-skipped owner/repo pr full-sha`
@@ -78,6 +78,10 @@ spec:
             # review.reviewerTimeout from the config (default 12m).
             - name: CURSOR_REVIEW_TIMEOUT
               value: 12m
+            # Bound the bundled Node.js cursor-agent V8 heap so concurrent
+            # reviews stay well under the 3Gi pod limit.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=512
             # Tracing is a no-op until OTEL_EXPORTER_OTLP_ENDPOINT is set.
             # After applying deploy/k8s/otel-collector.yaml:
             # - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -117,7 +121,7 @@ spec:
               cpu: 100m
               memory: 256Mi
             limits:
-              # Up to worker.maxConcurrentActivities (4) Cursor CLI processes.
+              # Up to worker.maxConcurrentActivities (2) Cursor CLI processes.
               memory: 3Gi
       volumes:
         - name: config
