@@ -180,8 +180,35 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 					"backend", s.Backend, "model", s.Model, "cooldownRemaining", s.Remaining.String(), "skippedPRs", s.Count)
 			}
 			if len(launch) > 0 {
-				if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, launch).Get(ctx, &summary.Triggered); err != nil {
+				firstBatch, restBatch := splitProbeBatch(launch)
+				var firstTriggered []string
+				if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, firstBatch).Get(ctx, &firstTriggered); err != nil {
 					return summary, err
+				}
+				summary.Triggered = append(summary.Triggered, firstTriggered...)
+				if len(restBatch) > 0 {
+					// Wait in workflow timer (not an activity) so worker
+					// activity slots stay free for the probe reviews to run.
+					if err := workflow.Sleep(ctx, usageLimitProbeTimeout); err != nil {
+						return summary, err
+					}
+					var probeCooldowns map[string]ModelCooldown
+					if err := workflow.ExecuteActivity(actx, a.UsageLimitCooldowns, firstBatch).Get(ctx, &probeCooldowns); err != nil {
+						return summary, err
+					}
+					restLaunch, restSkipped := SplitTargetsByCooldown(restBatch, probeCooldowns)
+					for _, s := range restSkipped {
+						summary.SkippedUsageLimit += s.Count
+						workflow.GetLogger(ctx).Info("pr-poller skip usage-limit cooldown",
+							"backend", s.Backend, "model", s.Model, "cooldownRemaining", s.Remaining.String(), "skippedPRs", s.Count)
+					}
+					if len(restLaunch) > 0 {
+						var restTriggered []string
+						if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, restLaunch).Get(ctx, &restTriggered); err != nil {
+							return summary, err
+						}
+						summary.Triggered = append(summary.Triggered, restTriggered...)
+					}
 				}
 			}
 		}
@@ -537,11 +564,7 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 		return nil, temporal.NewNonRetryableApplicationError("StartReviewTargets needs a Temporal client", "NoTemporalClient", nil)
 	}
 	started = []string{}
-	cooldowns := a.activeCooldowns(ctx, targets)
-	launch, skipped := SplitTargetsByCooldown(targets, cooldowns)
-	logCooldownSkips(ctx, skipped)
-
-	startOne := func(t ReviewTarget) error {
+	for _, t := range targets {
 		tc := corrTarget(t)
 		sctx, span := startSpan(ctx, telemetry.SpanStartTarget, tc)
 		request := reviewRequestForTarget(a.apiBase(), t)
@@ -553,51 +576,10 @@ func (a *Activities) StartReviewTargets(ctx context.Context, targets []ReviewTar
 		startErr := StartReview(telemetry.WithoutSpan(sctx), a.Temporal, a.TaskQueue, t.Key(), request)
 		if startErr != nil {
 			telemetry.End(span, startErr, "")
-			return startErr
+			return started, startErr
 		}
 		span.End()
 		started = append(started, fmt.Sprintf("%s#%d:%s@%.7s(%s)", t.Repo, t.PRNumber, t.LabelKey, t.HeadSHA, t.Model))
-		return nil
-	}
-
-	// Launch one review per model/backend first. Usage-limit failures return
-	// in a few seconds; if the probe sees one, skip the rest of that batch
-	// instead of starting every labeled PR.
-	grouped := map[string][]ReviewTarget{}
-	var order []string
-	for _, t := range launch {
-		key := cooldownKey(targetBackend(t), t.Model)
-		if _, ok := grouped[key]; !ok {
-			order = append(order, key)
-		}
-		grouped[key] = append(grouped[key], t)
-	}
-	for _, key := range order {
-		group := grouped[key]
-		if cd, blocked := cooldowns[key]; blocked {
-			logCooldownSkips(ctx, []CooldownSkip{{Backend: cd.Backend, Model: cd.Model, Remaining: cd.Remaining, Count: len(group)}})
-			continue
-		}
-		if err := startOne(group[0]); err != nil {
-			return started, err
-		}
-		if len(group) == 1 {
-			continue
-		}
-		if a.probeUsageLimit(ctx, group[0]) {
-			skip := CooldownSkip{Backend: targetBackend(group[0]), Model: group[0].Model, Remaining: usageLimitProbeTimeout, Count: len(group) - 1}
-			if cooldown, err := a.Poller.UsageLimitCooldownDuration(); err == nil {
-				skip.Remaining = cooldown
-			}
-			logCooldownSkips(ctx, []CooldownSkip{skip})
-			cooldowns[key] = ModelCooldown{Backend: skip.Backend, Model: skip.Model, Remaining: skip.Remaining}
-			continue
-		}
-		for _, t := range group[1:] {
-			if err := startOne(t); err != nil {
-				return started, err
-			}
-		}
 	}
 	return started, nil
 }

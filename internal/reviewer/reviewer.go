@@ -461,12 +461,13 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 		attribute.Bool(telemetry.AttrReviewerGateway, cfg.GatewayURL != ""),
 		attribute.String(telemetry.AttrReviewerMode, cfg.Mode),
 	)
+	var diagTail string
 	finish := func(code int, err error) int {
 		class := ""
 		if err != nil {
-			class = telemetry.Classify(err, "")
-			telemetry.SetOutcome(cliSpan, telemetry.OutcomeFor(err, "", "", 0, false), class, "")
-			telemetry.End(cliSpan, err, "")
+			class = telemetry.Classify(err, diagTail)
+			telemetry.SetOutcome(cliSpan, telemetry.OutcomeFor(err, diagTail, "", 0, false), class, "")
+			telemetry.End(cliSpan, err, diagTail)
 		} else {
 			cliSpan.End()
 		}
@@ -582,9 +583,9 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	var out bytes.Buffer
-	var errTail bytes.Buffer
+	var errBuf bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = io.MultiWriter(stderr, &errTail)
+	cmd.Stderr = io.MultiWriter(stderr, &tailBuffer{buf: &errBuf, max: maxStderrTailBytes})
 
 	started := time.Now()
 	logf("running %s --model %s (gateway=%v, timeout=%s)", filepath.Base(cfg.AgentBin), cfg.Model, gateway, cfg.Timeout)
@@ -596,7 +597,8 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 		// cannot leave grandchildren behind after the direct child exits.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	stderrTail := errTail.String()
+	stderrTail := errBuf.String()
+	diagTail = stderrTail
 	if runCtx.Err() == context.DeadlineExceeded {
 		logf("agent timed out after %s", cfg.Timeout)
 		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "killed"))
@@ -605,15 +607,24 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	}
 	if runErr != nil {
 		logf("agent failed after %s: %v", elapsed, runErr)
-		class := telemetry.Classify(runErr, stderrTail+"\n"+out.String())
+		outTail := tailString(out.String(), maxStderrTailBytes)
+		combined := stderrTail
+		if outTail != "" {
+			combined = stderrTail + "\n" + outTail
+		}
+		class := telemetry.Classify(runErr, combined)
 		exitClass := "agent_failed"
 		code := ExitAgentFailed
 		if class == telemetry.ClassUsageLimit {
 			exitClass = "usage_limit"
 			code = ExitUsageLimit
+			diagTail = combined
+			if telemetry.Classify(runErr, stderrTail) != telemetry.ClassUsageLimit && outTail != "" {
+				logf("usage limit: %s", telemetry.Truncate(telemetry.Redact(strings.TrimSpace(outTail)), 300))
+			}
 		}
 		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, exitClass), attribute.String(telemetry.AttrErrorClass, class))
-		telemetry.End(sub, runErr, stderrTail)
+		telemetry.End(sub, runErr, diagTail)
 		return finish(code, runErr)
 	}
 	sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "ok"), attribute.Int(telemetry.AttrProcessExit, 0))
@@ -677,4 +688,27 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	cliSpan.End()
 	telemetry.Current().ForceFlush(2 * time.Second)
 	return ExitOK
+}
+
+const maxStderrTailBytes = 16 * 1024
+
+// tailBuffer keeps at most max trailing bytes of CLI stderr in memory.
+type tailBuffer struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.buf.Write(p)
+	if extra := t.buf.Len() - t.max; extra > 0 {
+		t.buf.Next(extra)
+	}
+	return len(p), nil
+}
+
+func tailString(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[len(s)-max:]
 }

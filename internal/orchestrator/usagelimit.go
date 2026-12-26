@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
@@ -24,13 +23,13 @@ const (
 	// DefaultUsageLimitCooldown is how long pr-poller refuses to launch new
 	// reviews for a model/backend after a ReviewerUsageLimit failure.
 	DefaultUsageLimitCooldown = time.Hour
-	usageLimitProbeEvery      = 500 * time.Millisecond
 	reviewerBackendCursor     = telemetry.ProviderCursor
 )
 
-// usageLimitProbeTimeout is how long StartReviewTargets waits on the first
-// launched review of a model to see a fast usage-limit failure before
-// fanning out the rest of that model's batch. Tests may shorten it.
+// usageLimitProbeTimeout is how long PRPollerWorkflow sleeps in a workflow
+// timer after launching the first review of a model before checking whether
+// it failed fast with ReviewerUsageLimit and fanning out the rest of that
+// model's batch.
 var usageLimitProbeTimeout = 30 * time.Second
 
 // ModelCooldown is an active usage-limit circuit breaker for one backend/model.
@@ -81,6 +80,22 @@ func cooldownKey(backend, model string) string {
 
 func targetBackend(ReviewTarget) string { return reviewerBackendCursor }
 
+// splitProbeBatch splits targets into one probe target per (backend, model)
+// group and the remaining targets in each group, preserving deterministic order.
+func splitProbeBatch(targets []ReviewTarget) (first, rest []ReviewTarget) {
+	seen := map[string]bool{}
+	for _, t := range targets {
+		key := cooldownKey(targetBackend(t), t.Model)
+		if !seen[key] {
+			seen[key] = true
+			first = append(first, t)
+		} else {
+			rest = append(rest, t)
+		}
+	}
+	return first, rest
+}
+
 // SplitTargetsByCooldown partitions targets into those that may launch and
 // those whose model/backend is still inside a usage-limit cooldown.
 func SplitTargetsByCooldown(targets []ReviewTarget, cooldowns map[string]ModelCooldown) (launch []ReviewTarget, skipped []CooldownSkip) {
@@ -117,10 +132,10 @@ func (p PollerConfig) UsageLimitCooldownDuration() (time.Duration, error) {
 }
 
 // UsageLimitCooldowns reports model/backend keys currently inside the
-// usage-limit cooldown, using Temporal workflow failure history so the
-// breaker survives pod restarts and OOMKills. Cursor CLI has no cheap
-// non-spawning quota check, so recent ReviewerUsageLimit failures are the
-// source of truth.
+// usage-limit cooldown, using Temporal workflow close events so the breaker
+// survives pod restarts and OOMKills without downloading full diff histories.
+// Cursor CLI has no cheap non-spawning quota check, so recent
+// ReviewerUsageLimit failures are the source of truth.
 func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTarget) (out map[string]ModelCooldown, err error) {
 	telemetry.RecordAttemptStarted(ctx, "UsageLimitCooldowns", telemetry.Correlation{}, attemptAttrs(ctx)...)
 	defer func() {
@@ -139,6 +154,7 @@ func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTa
 		return nil, cerr
 	}
 	now := time.Now()
+	since := now.Add(-cooldown)
 	seen := map[string]struct{}{}
 	consider := func(workflowID, runID string, closeTime time.Time) {
 		if workflowID == "" {
@@ -178,7 +194,7 @@ func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTa
 		out[key] = ModelCooldown{Backend: backend, Model: model, FailedAt: failedAt, Until: until, Remaining: remaining}
 	}
 
-	if listErr := a.forEachFailedReview(ctx, func(info *workflow.WorkflowExecutionInfo) {
+	if listErr := a.forEachFailedReview(ctx, since, func(info *workflow.WorkflowExecutionInfo) {
 		closeTime := time.Time{}
 		if ts := info.GetCloseTime(); ts != nil {
 			closeTime = ts.AsTime()
@@ -194,6 +210,8 @@ func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTa
 		activityWarn(ctx, "listing failed review workflows for usage-limit cooldown failed; falling back to current targets", "error", listErr.Error())
 	}
 
+	// Also inspect the current targets directly via mutable state to cover
+	// visibility indexing lag right after a fast failure (or if ListWorkflow failed).
 	for _, t := range targets {
 		heartbeat(ctx, t.Key())
 		desc, derr := a.Temporal.DescribeWorkflowExecution(ctx, t.Key(), "")
@@ -227,13 +245,14 @@ func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTa
 	return out, nil
 }
 
-func (a *Activities) forEachFailedReview(ctx context.Context, fn func(*workflow.WorkflowExecutionInfo)) error {
+func (a *Activities) forEachFailedReview(ctx context.Context, since time.Time, fn func(*workflow.WorkflowExecutionInfo)) error {
+	query := fmt.Sprintf(`WorkflowType = "CodeReviewWorkflow" AND ExecutionStatus = "Failed" AND CloseTime >= "%s"`, since.UTC().Format(time.RFC3339))
 	var token []byte
 	for {
 		resp, err := a.Temporal.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
 			PageSize:      100,
 			NextPageToken: token,
-			Query:         `WorkflowType = "CodeReviewWorkflow" AND ExecutionStatus = "Failed"`,
+			Query:         query,
 		})
 		if err != nil {
 			return err
@@ -251,26 +270,24 @@ func (a *Activities) forEachFailedReview(ctx context.Context, fn func(*workflow.
 func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID string) (model, backend string, failedAt time.Time, hit bool) {
 	backend = reviewerBackendCursor
 	model = modelFromWorkflowID(workflowID, a.Review.Labels)
-	iter := a.Temporal.GetWorkflowHistory(ctx, workflowID, runID, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	// Fetch only the close event so PR diffs stored in earlier history events
+	// are never downloaded into the orchestrator pod.
+	iter := a.Temporal.GetWorkflowHistory(ctx, workflowID, runID, false, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
 	for iter.HasNext() {
 		event, err := iter.Next()
 		if err != nil {
 			activityWarn(ctx, "reading workflow history failed", "workflow", workflowID, "error", err.Error())
 			return model, backend, failedAt, false
 		}
-		if started := event.GetWorkflowExecutionStartedEventAttributes(); started != nil && started.GetInput() != nil {
-			var req ReviewRequest
-			if err := converter.GetDefaultDataConverter().FromPayloads(started.GetInput(), &req); err == nil {
-				if req.Model != "" {
-					model = req.Model
-				}
-			}
-		}
 		if failed := event.GetWorkflowExecutionFailedEventAttributes(); failed != nil {
 			if event.GetEventTime() != nil {
 				failedAt = event.GetEventTime().AsTime()
 			}
-			hit = failureIsUsageLimit(failed.GetFailure())
+			var detailModel string
+			hit, detailModel = failureUsageLimit(failed.GetFailure())
+			if detailModel != "" {
+				model = detailModel
+			}
 		}
 	}
 	if model == "" {
@@ -279,18 +296,30 @@ func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID st
 	return model, backend, failedAt, hit
 }
 
-func failureIsUsageLimit(f *failure.Failure) bool {
+func failureUsageLimit(f *failure.Failure) (hit bool, model string) {
+	fromReviewActivity := false
+	textHit := false
 	for f != nil {
-		if app := f.GetApplicationFailureInfo(); app != nil && app.GetType() == ReviewerUsageLimitError {
-			return true
+		if act := f.GetActivityFailureInfo(); act != nil && act.GetActivityType().GetName() == "RunReviewAgent" {
+			fromReviewActivity = true
 		}
-		blob := f.GetMessage()
-		if telemetry.Classify(errors.New(blob), "") == telemetry.ClassUsageLimit {
-			return true
+		if app := f.GetApplicationFailureInfo(); app != nil && app.GetType() == ReviewerUsageLimitError {
+			if details := app.GetDetails(); details != nil && len(details.GetPayloads()) > 0 {
+				var m string
+				if err := converter.GetDefaultDataConverter().FromPayloads(details, &m); err == nil && strings.TrimSpace(m) != "" {
+					model = strings.TrimSpace(m)
+				}
+			}
+			return true, model
+		}
+		if blob := f.GetMessage(); blob != "" && telemetry.Classify(errors.New(blob), "") == telemetry.ClassUsageLimit {
+			textHit = true
 		}
 		f = f.GetCause()
 	}
-	return false
+	// Only accept text-based classification for failures from RunReviewAgent so
+	// GitHub API rate-limit errors in FetchDiff/PostReview never trip LLM cooldowns.
+	return fromReviewActivity && textHit, ""
 }
 
 func modelFromWorkflowID(workflowID string, rules []LabelRule) string {
@@ -306,68 +335,4 @@ func modelFromWorkflowID(workflowID string, rules []LabelRule) string {
 		}
 	}
 	return ""
-}
-
-func (a *Activities) activeCooldowns(ctx context.Context, targets []ReviewTarget) map[string]ModelCooldown {
-	cooldowns, err := a.UsageLimitCooldowns(ctx, targets)
-	if err != nil {
-		activityWarn(ctx, "usage-limit cooldown check failed; launching reviews", "error", err.Error())
-		return map[string]ModelCooldown{}
-	}
-	return cooldowns
-}
-
-func logCooldownSkips(ctx context.Context, skipped []CooldownSkip) {
-	for _, s := range skipped {
-		activityInfo(ctx, "skipping PR reviews: usage-limit cooldown",
-			"backend", s.Backend, "model", s.Model, "cooldownRemaining", s.Remaining.String(), "skippedPRs", s.Count)
-		_, span := telemetry.Start(ctx, "agentflow.poller.usage_limit_skip",
-			attribute.String(telemetry.AttrGenAIModel, s.Model),
-			attribute.String("agentflow.reviewer.backend", s.Backend),
-			attribute.String("agentflow.usage_limit.cooldown_remaining", s.Remaining.String()),
-			attribute.Int("agentflow.poller.skipped_usage_limit", s.Count),
-		)
-		span.End()
-	}
-}
-
-// probeUsageLimit waits briefly for a just-started review to fail with
-// ReviewerUsageLimit. Usage-limit failures return in a few seconds; a real
-// review stays running, and the probe then lets the rest of the batch launch.
-func (a *Activities) probeUsageLimit(ctx context.Context, t ReviewTarget) bool {
-	if a.Temporal == nil {
-		return false
-	}
-	deadline := time.Now().Add(usageLimitProbeTimeout)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return false
-		}
-		heartbeat(ctx, "probe:"+t.Key())
-		desc, err := a.Temporal.DescribeWorkflowExecution(ctx, t.Key(), "")
-		if err != nil {
-			time.Sleep(usageLimitProbeEvery)
-			continue
-		}
-		info := desc.GetWorkflowExecutionInfo()
-		if info == nil {
-			time.Sleep(usageLimitProbeEvery)
-			continue
-		}
-		switch info.GetStatus() {
-		case enums.WORKFLOW_EXECUTION_STATUS_RUNNING, enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW:
-			time.Sleep(usageLimitProbeEvery)
-			continue
-		case enums.WORKFLOW_EXECUTION_STATUS_FAILED:
-			runID := ""
-			if exec := info.GetExecution(); exec != nil {
-				runID = exec.GetRunId()
-			}
-			_, _, _, hit := a.usageLimitFailure(ctx, t.Key(), runID)
-			return hit
-		default:
-			return false
-		}
-	}
-	return false
 }

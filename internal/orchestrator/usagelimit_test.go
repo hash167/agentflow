@@ -99,9 +99,11 @@ func (f *fakeHistoryIter) Next() (*history.HistoryEvent, error) {
 }
 
 type fakeTemporal struct {
-	failed []*workflow.WorkflowExecutionInfo
-	hist   map[string][]*history.HistoryEvent
-	desc   map[string]*workflowservice.DescribeWorkflowExecutionResponse
+	failed     []*workflow.WorkflowExecutionInfo
+	hist       map[string][]*history.HistoryEvent
+	desc       map[string]*workflowservice.DescribeWorkflowExecutionResponse
+	lastQuery  string
+	lastFilter enums.HistoryEventFilterType
 }
 
 func (f *fakeTemporal) DescribeWorkflowExecution(_ context.Context, workflowID, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
@@ -118,25 +120,20 @@ func (f *fakeTemporal) QueryWorkflow(context.Context, string, string, string, ..
 func (f *fakeTemporal) SignalWithStartWorkflow(context.Context, string, string, interface{}, client.StartWorkflowOptions, interface{}, ...interface{}) (client.WorkflowRun, error) {
 	return nil, nil
 }
-func (f *fakeTemporal) GetWorkflowHistory(_ context.Context, workflowID, _ string, _ bool, _ enums.HistoryEventFilterType) client.HistoryEventIterator {
+func (f *fakeTemporal) GetWorkflowHistory(_ context.Context, workflowID, _ string, _ bool, filterType enums.HistoryEventFilterType) client.HistoryEventIterator {
+	f.lastFilter = filterType
 	return &fakeHistoryIter{events: f.hist[workflowID]}
 }
-func (f *fakeTemporal) ListWorkflow(context.Context, *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+func (f *fakeTemporal) ListWorkflow(_ context.Context, req *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+	f.lastQuery = req.GetQuery()
 	return &workflowservice.ListWorkflowExecutionsResponse{Executions: f.failed}, nil
 }
 
 func usageLimitHistory(t *testing.T, model string, failedAt time.Time) []*history.HistoryEvent {
 	t.Helper()
-	payload, err := converter.GetDefaultDataConverter().ToPayloads(ReviewRequest{Repo: "o/a", PRNumber: 1, Model: model})
+	details, err := converter.GetDefaultDataConverter().ToPayloads(model)
 	require.NoError(t, err)
 	return []*history.HistoryEvent{
-		{
-			EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-			EventTime: timestamppb.New(failedAt.Add(-time.Second)),
-			Attributes: &history.HistoryEvent_WorkflowExecutionStartedEventAttributes{
-				WorkflowExecutionStartedEventAttributes: &history.WorkflowExecutionStartedEventAttributes{Input: payload},
-			},
-		},
 		{
 			EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
 			EventTime: timestamppb.New(failedAt),
@@ -144,10 +141,19 @@ func usageLimitHistory(t *testing.T, model string, failedAt time.Time) []*histor
 				WorkflowExecutionFailedEventAttributes: &history.WorkflowExecutionFailedEventAttributes{
 					Failure: &failure.Failure{
 						Message: "activity error",
+						FailureInfo: &failure.Failure_ActivityFailureInfo{
+							ActivityFailureInfo: &failure.ActivityFailureInfo{
+								ActivityType: &common.ActivityType{Name: "RunReviewAgent"},
+							},
+						},
 						Cause: &failure.Failure{
 							Message: "reviewer usage limit",
 							FailureInfo: &failure.Failure_ApplicationFailureInfo{
-								ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: ReviewerUsageLimitError, NonRetryable: true},
+								ApplicationFailureInfo: &failure.ApplicationFailureInfo{
+									Type:         ReviewerUsageLimitError,
+									NonRetryable: true,
+									Details:      details,
+								},
 							},
 						},
 					},
@@ -157,7 +163,7 @@ func usageLimitHistory(t *testing.T, model string, failedAt time.Time) []*histor
 	}
 }
 
-func TestUsageLimitCooldownsReadsTemporalFailureHistory(t *testing.T) {
+func TestUsageLimitCooldownsReadsCloseEventWithCloseTimeFilter(t *testing.T) {
 	now := time.Now()
 	wfID := ReviewWorkflowID("o/a", 1, "claude")
 	ft := &fakeTemporal{
@@ -167,6 +173,7 @@ func TestUsageLimitCooldownsReadsTemporalFailureHistory(t *testing.T) {
 			CloseTime: timestamppb.New(now.Add(-10 * time.Minute)),
 		}},
 		hist: map[string][]*history.HistoryEvent{
+			// Model in error details overrides label rule model when config changed.
 			wfID: usageLimitHistory(t, "claude-opus-5-5-high", now.Add(-10*time.Minute)),
 		},
 	}
@@ -177,6 +184,9 @@ func TestUsageLimitCooldownsReadsTemporalFailureHistory(t *testing.T) {
 	}
 	got, err := a.UsageLimitCooldowns(context.Background(), nil)
 	require.NoError(t, err)
+	require.Contains(t, ft.lastQuery, `CloseTime >= "`, "ListWorkflow must bound scan by CloseTime")
+	require.Equal(t, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, ft.lastFilter, "must fetch only close event, not full diff history")
+
 	cd, ok := got[cooldownKey(reviewerBackendCursor, "claude-opus-5-5-high")]
 	require.True(t, ok, "%v", got)
 	require.Equal(t, "claude-opus-5-5-high", cd.Model)
@@ -184,6 +194,47 @@ func TestUsageLimitCooldownsReadsTemporalFailureHistory(t *testing.T) {
 
 	_, grokBlocked := got[cooldownKey(reviewerBackendCursor, "grok-4.7")]
 	require.False(t, grokBlocked)
+}
+
+func TestUsageLimitCooldownsIgnoresNonReviewerRateLimitErrors(t *testing.T) {
+	now := time.Now()
+	wfID := ReviewWorkflowID("o/a", 1, "claude")
+	ft := &fakeTemporal{
+		failed: []*workflow.WorkflowExecutionInfo{{
+			Execution: &common.WorkflowExecution{WorkflowId: wfID, RunId: "run-1"},
+			Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
+			CloseTime: timestamppb.New(now.Add(-5 * time.Minute)),
+		}},
+		hist: map[string][]*history.HistoryEvent{
+			wfID: {{
+				EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+				EventTime: timestamppb.New(now.Add(-5 * time.Minute)),
+				Attributes: &history.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+					WorkflowExecutionFailedEventAttributes: &history.WorkflowExecutionFailedEventAttributes{
+						Failure: &failure.Failure{
+							Message: "activity error",
+							FailureInfo: &failure.Failure_ActivityFailureInfo{
+								ActivityFailureInfo: &failure.ActivityFailureInfo{
+									ActivityType: &common.ActivityType{Name: "FetchDiff"},
+								},
+							},
+							Cause: &failure.Failure{
+								Message: "GitHub API rate limit reached",
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+	a := &Activities{
+		Temporal: ft,
+		Poller:   PollerConfig{UsageLimitCooldown: "1h"},
+		Review:   ReviewConfig{Labels: testRules},
+	}
+	got, err := a.UsageLimitCooldowns(context.Background(), nil)
+	require.NoError(t, err)
+	require.Empty(t, got, "FetchDiff GitHub rate-limit error must not trip LLM model cooldown")
 }
 
 func TestUsageLimitCooldownsExpiresAfterWindow(t *testing.T) {
@@ -209,103 +260,40 @@ func TestUsageLimitCooldownsExpiresAfterWindow(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestStartReviewTargetsProbesFirstUsageLimitAndSkipsRest(t *testing.T) {
-	old := usageLimitProbeTimeout
-	usageLimitProbeTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { usageLimitProbeTimeout = old })
+func TestPRPollerProbesFirstTargetPerModelViaWorkflowTimerAndSkipsRest(t *testing.T) {
+	prs := []PRInfo{
+		{Repo: "o/a", PRNumber: 1, HeadSHA: "aaa", Title: "one", Labels: []string{LabelClaude, LabelDefault}},
+		{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb", Title: "two", Labels: []string{LabelClaude, LabelDefault}},
+	}
+	listed := ListOpenPRsResult{Repos: []string{"o/a"}, PRs: prs, Targets: TargetsForPRs(prs, testRules), MaxDiffBytes: 500_000}
+	require.Len(t, listed.Targets, 4) // pr1:default, pr1:claude, pr2:default, pr2:claude
+	firstBatch := []ReviewTarget{listed.Targets[0], listed.Targets[1]}
+	restGrok := []ReviewTarget{listed.Targets[2]}
 
-	first := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 1, HeadSHA: "aaa", Title: "one"}, LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high"}
-	second := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb", Title: "two"}, LabelKey: "claude", Label: LabelClaude, Model: "claude-opus-5-5-high"}
-	other := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 3, HeadSHA: "ccc", Title: "three"}, LabelKey: "default", Label: LabelDefault, Model: "grok-4.7"}
-
-	started := []string{}
-	ft := &probeTemporal{
-		recordingTemporal: recordingTemporal{
-			fakeTemporal: fakeTemporal{
-				hist: map[string][]*history.HistoryEvent{
-					first.Key(): usageLimitHistory(t, first.Model, time.Now()),
-				},
-			},
-			started: &started,
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	a := &Activities{}
+	env.RegisterActivity(a)
+	env.OnActivity(a.ListOpenPRs, mock.Anything).Return(listed, nil).Once()
+	env.OnActivity(a.LastReviewedTargets, mock.Anything, listed.Targets).Return(map[string]Reviewed{}, nil).Once()
+	// Initial check: no active cooldowns.
+	env.OnActivity(a.UsageLimitCooldowns, mock.Anything, listed.Targets).Return(map[string]ModelCooldown{}, nil).Once()
+	// First batch: one probe per model (pr1:default, pr1:claude).
+	env.OnActivity(a.StartReviewTargets, mock.Anything, firstBatch).Return([]string{firstBatch[0].Key(), firstBatch[1].Key()}, nil).Once()
+	// After workflow.Sleep probe timer: claude hit a usage limit; grok stayed healthy.
+	env.OnActivity(a.UsageLimitCooldowns, mock.Anything, firstBatch).Return(map[string]ModelCooldown{
+		cooldownKey(reviewerBackendCursor, "claude-opus-5-5-high"): {
+			Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", Remaining: 59 * time.Minute,
 		},
-		firstID: first.Key(),
-	}
-	a := &Activities{Temporal: ft, TaskQueue: "code-review", Poller: PollerConfig{UsageLimitCooldown: "1h"}, Review: ReviewConfig{Labels: testRules, Sink: SinkConfig{APIBase: "https://api.github.com"}}}
-	got, err := a.StartReviewTargets(context.Background(), []ReviewTarget{first, second, other})
-	require.NoError(t, err)
-	require.Equal(t, []string{first.Key(), other.Key()}, started)
-	require.Len(t, got, 2)
-}
+	}, nil).Once()
+	// Second batch: only pr2:default launches; pr2:claude is skipped and counted.
+	env.OnActivity(a.StartReviewTargets, mock.Anything, restGrok).Return([]string{restGrok[0].Key()}, nil).Once()
 
-type recordingTemporal struct {
-	fakeTemporal
-	started *[]string
-}
-
-func (f *recordingTemporal) SignalWithStartWorkflow(_ context.Context, workflowID, _ string, _ interface{}, _ client.StartWorkflowOptions, _ interface{}, _ ...interface{}) (client.WorkflowRun, error) {
-	*f.started = append(*f.started, workflowID)
-	return nil, nil
-}
-
-// probeTemporal reports the first launched review as FAILED with a usage
-// limit only after that workflow has been started, so the cooldown check
-// does not skip it before the probe runs.
-type probeTemporal struct {
-	recordingTemporal
-	firstID string
-}
-
-func (f *probeTemporal) DescribeWorkflowExecution(_ context.Context, workflowID, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-	started := false
-	for _, id := range *f.started {
-		if id == workflowID {
-			started = true
-			break
-		}
-	}
-	if workflowID == f.firstID && started {
-		return &workflowservice.DescribeWorkflowExecutionResponse{
-			WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
-				Execution: &common.WorkflowExecution{WorkflowId: workflowID, RunId: "run-1"},
-				Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
-				CloseTime: timestamppb.New(time.Now()),
-			},
-		}, nil
-	}
-	return &workflowservice.DescribeWorkflowExecutionResponse{
-		WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
-			Execution: &common.WorkflowExecution{WorkflowId: workflowID, RunId: "run"},
-			Status:    enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
-		},
-	}, nil
-}
-
-func TestStartReviewTargetsSkipsModelsAlreadyInCooldown(t *testing.T) {
-	opus := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 1, HeadSHA: "aaa"}, LabelKey: "claude", Model: "claude-opus-5-5-high"}
-	grok := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb"}, LabelKey: "default", Model: "grok-4.7"}
-	wfID := ReviewWorkflowID("o/x", 9, "claude")
-	started := []string{}
-	ft := &recordingTemporal{
-		fakeTemporal: fakeTemporal{
-			failed: []*workflow.WorkflowExecutionInfo{{
-				Execution: &common.WorkflowExecution{WorkflowId: wfID, RunId: "run-9"},
-				Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
-				CloseTime: timestamppb.New(time.Now().Add(-5 * time.Minute)),
-			}},
-			hist: map[string][]*history.HistoryEvent{
-				wfID: usageLimitHistory(t, opus.Model, time.Now().Add(-5*time.Minute)),
-			},
-			desc: map[string]*workflowservice.DescribeWorkflowExecutionResponse{
-				grok.Key(): {WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING}},
-			},
-		},
-		started: &started,
-	}
-	old := usageLimitProbeTimeout
-	usageLimitProbeTimeout = 5 * time.Millisecond
-	t.Cleanup(func() { usageLimitProbeTimeout = old })
-	a := &Activities{Temporal: ft, TaskQueue: "code-review", Poller: PollerConfig{UsageLimitCooldown: "1h"}, Review: ReviewConfig{Labels: testRules}}
-	_, err := a.StartReviewTargets(context.Background(), []ReviewTarget{opus, grok})
-	require.NoError(t, err)
-	require.Equal(t, []string{grok.Key()}, started)
+	env.ExecuteWorkflow(PRPollerWorkflow)
+	require.NoError(t, env.GetWorkflowError())
+	var summary PollSummary
+	require.NoError(t, env.GetWorkflowResult(&summary))
+	require.Equal(t, []string{firstBatch[0].Key(), firstBatch[1].Key(), restGrok[0].Key()}, summary.Triggered)
+	require.Equal(t, 1, summary.SkippedUsageLimit)
+	env.AssertExpectations(t)
 }

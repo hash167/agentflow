@@ -57,6 +57,10 @@ func TestIsolatedEnvDropsOrchestratorSecrets(t *testing.T) {
 	require.NotContains(t, joined, "GITHUB_APP_PRIVATE_KEY=")
 	require.Contains(t, joined, "CURSOR_API_KEY=cursor-key")
 	require.Contains(t, joined, "CURSOR_REVIEW_MODEL=grok-4.7")
+	t.Setenv("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	env = IsolatedEnv()
+	joined = strings.Join(env, "\n")
+	require.Contains(t, joined, "TRACEPARENT=")
 }
 
 func TestIsolatedEnvPreservesNodeOptions(t *testing.T) {
@@ -68,10 +72,6 @@ func TestIsolatedEnvPreservesNodeOptions(t *testing.T) {
 	require.Contains(t, joined, "NODE_OPTIONS=--max-old-space-size=512")
 	require.NotContains(t, joined, "GITHUB_TOKEN=")
 	require.NotContains(t, joined, "UNRELATED_SECRET=")
-	t.Setenv("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-	env = IsolatedEnv()
-	joined = strings.Join(env, "\n")
-	require.Contains(t, joined, "TRACEPARENT=")
 }
 
 func TestExtractVerdictRejects(t *testing.T) {
@@ -202,6 +202,16 @@ func TestRunUsageLimitOnStderrExits4(t *testing.T) {
 	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
 	code, _, stderr := runWith(t, bin, sampleInput)
 	require.Equal(t, ExitUsageLimit, code, stderr)
+}
+
+func TestRunUsageLimitOnStdoutExits4AndLogsReason(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent")
+	script := "#!/bin/sh\necho 'quota exceeded for claude-opus'\nexit 1\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
+	code, _, stderr := runWith(t, bin, sampleInput)
+	require.Equal(t, ExitUsageLimit, code, stderr)
+	require.Contains(t, stderr, "usage limit: quota exceeded for claude-opus")
 }
 
 func TestRunUsageLimitCLIErrorResultExits4(t *testing.T) {

@@ -427,7 +427,7 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 				// window; retrying immediately only multiplies Node.js cold starts.
 				return result, temporal.NewNonRetryableApplicationError(
 					fmt.Sprintf("reviewer usage limit: %s", telemetry.SafeStderr(strings.TrimSpace(stderrTail))),
-					ReviewerUsageLimitError, err)
+					ReviewerUsageLimitError, err, request.Model)
 			}
 			if errors.As(err, &exitErr) {
 				switch exitErr.ExitCode() {
