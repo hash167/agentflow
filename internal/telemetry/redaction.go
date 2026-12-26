@@ -68,7 +68,7 @@ func Truncate(s string, max int) string {
 		}
 		end--
 	}
-	if end < max && end > 0 && !utf8.ValidString(s[end:max]) {
+	if end < max && utf8.RuneStart(s[end]) && !utf8.ValidString(s[end:max]) {
 		return s[:end] + "…"
 	}
 	return s[:max] + "…"

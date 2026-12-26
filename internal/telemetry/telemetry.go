@@ -218,7 +218,7 @@ func newExporter(ctx context.Context, endpoint, protocol string) (sdktrace.SpanE
 		return otlptracegrpc.New(ctx, opts...)
 	}
 	rawURL := ensureURL(endpoint)
-	if strings.HasPrefix(endpoint, "http://") || (!strings.Contains(endpoint, "://") && !strings.Contains(endpoint, "443")) {
+	if strings.HasPrefix(rawURL, "http://") {
 		u, err := url.Parse(rawURL)
 		if err != nil {
 			return nil, err
@@ -227,12 +227,12 @@ func newExporter(ctx context.Context, endpoint, protocol string) (sdktrace.SpanE
 			otlptracehttp.WithEndpoint(u.Host),
 			otlptracehttp.WithInsecure(),
 		}
-		if u.Path != "" && u.Path != "/" {
-			opts = append(opts, otlptracehttp.WithURLPath(u.Path))
+		if path := strings.TrimRight(u.Path, "/"); path != "" {
+			opts = append(opts, otlptracehttp.WithURLPath(path))
 		}
 		return otlptracehttp.New(ctx, opts...)
 	}
-	return otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(rawURL))
+	return otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(strings.TrimRight(rawURL, "/")))
 }
 
 func stripScheme(endpoint string) string {
@@ -245,8 +245,12 @@ func stripScheme(endpoint string) string {
 }
 
 func ensureURL(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
 	if strings.Contains(endpoint, "://") {
 		return endpoint
+	}
+	if strings.Contains(endpoint, "443") {
+		return "https://" + endpoint
 	}
 	return "http://" + endpoint
 }
