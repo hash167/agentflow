@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -102,11 +103,17 @@ type fakeTemporal struct {
 	failed     []*workflow.WorkflowExecutionInfo
 	hist       map[string][]*history.HistoryEvent
 	desc       map[string]*workflowservice.DescribeWorkflowExecutionResponse
+	descErr    map[string]error
 	lastQuery  string
 	lastFilter enums.HistoryEventFilterType
 }
 
 func (f *fakeTemporal) DescribeWorkflowExecution(_ context.Context, workflowID, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	if f.descErr != nil {
+		if err, ok := f.descErr[workflowID]; ok {
+			return nil, err
+		}
+	}
 	if f.desc != nil {
 		if d, ok := f.desc[workflowID]; ok {
 			return d, nil
@@ -260,7 +267,68 @@ func TestUsageLimitCooldownsExpiresAfterWindow(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestPRPollerProbesFirstTargetPerModelViaWorkflowTimerAndSkipsRest(t *testing.T) {
+func TestCheckProbeTargetsClassifiesWorkflowStates(t *testing.T) {
+	now := time.Now()
+	runningT := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 1, HeadSHA: "a"}, LabelKey: "m1", Model: "m-running"}
+	completedT := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 2, HeadSHA: "b"}, LabelKey: "m2", Model: "m-completed"}
+	usageLimitT := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 3, HeadSHA: "c"}, LabelKey: "claude", Model: "claude-opus-5-5-high"}
+	otherFailT := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 4, HeadSHA: "d"}, LabelKey: "m4", Model: "m-other-fail"}
+	errDescT := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 5, HeadSHA: "e"}, LabelKey: "m5", Model: "m-desc-err"}
+
+	ft := &fakeTemporal{
+		desc: map[string]*workflowservice.DescribeWorkflowExecutionResponse{
+			runningT.Key(): {WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
+				Execution: &common.WorkflowExecution{WorkflowId: runningT.Key(), RunId: "r1"},
+				Status:    enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			}},
+			completedT.Key(): {WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
+				Execution: &common.WorkflowExecution{WorkflowId: completedT.Key(), RunId: "r2"},
+				Status:    enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			}},
+			usageLimitT.Key(): {WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
+				Execution: &common.WorkflowExecution{WorkflowId: usageLimitT.Key(), RunId: "r3"},
+				Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
+				CloseTime: timestamppb.New(now.Add(-5 * time.Second)),
+			}},
+			otherFailT.Key(): {WorkflowExecutionInfo: &workflow.WorkflowExecutionInfo{
+				Execution: &common.WorkflowExecution{WorkflowId: otherFailT.Key(), RunId: "r4"},
+				Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
+				CloseTime: timestamppb.New(now.Add(-5 * time.Second)),
+			}},
+		},
+		descErr: map[string]error{
+			errDescT.Key(): errors.New("transient rpc error"),
+		},
+		hist: map[string][]*history.HistoryEvent{
+			usageLimitT.Key(): usageLimitHistory(t, usageLimitT.Model, now.Add(-5*time.Second)),
+			otherFailT.Key(): {{
+				EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+				EventTime: timestamppb.New(now.Add(-5 * time.Second)),
+				Attributes: &history.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+					WorkflowExecutionFailedEventAttributes: &history.WorkflowExecutionFailedEventAttributes{
+						Failure: &failure.Failure{Message: "diff fetch HTTP 404"},
+					},
+				},
+			}},
+		},
+	}
+	a := &Activities{
+		Temporal: ft,
+		Poller:   PollerConfig{UsageLimitCooldown: "1h"},
+		Review:   ReviewConfig{Labels: testRules},
+	}
+	got, err := a.CheckProbeTargets(context.Background(), []ReviewTarget{runningT, completedT, usageLimitT, otherFailT, errDescT})
+	require.NoError(t, err)
+	require.Equal(t, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, ft.lastFilter)
+	require.Equal(t, ProbeStateRunning, got[cooldownKey(reviewerBackendCursor, runningT.Model)].State)
+	require.Equal(t, ProbeStateReady, got[cooldownKey(reviewerBackendCursor, completedT.Model)].State)
+	require.Equal(t, ProbeStateUsageLimit, got[cooldownKey(reviewerBackendCursor, usageLimitT.Model)].State)
+	require.Greater(t, got[cooldownKey(reviewerBackendCursor, usageLimitT.Model)].Remaining, 50*time.Minute)
+	require.Equal(t, ProbeStateReady, got[cooldownKey(reviewerBackendCursor, otherFailT.Model)].State)
+	require.Equal(t, ProbeStateRunning, got[cooldownKey(reviewerBackendCursor, errDescT.Model)].State, "describe error must fail closed as running")
+}
+
+func TestPRPollerWaitsForProbeTerminalBeforeFanOut(t *testing.T) {
 	prs := []PRInfo{
 		{Repo: "o/a", PRNumber: 1, HeadSHA: "aaa", Title: "one", Labels: []string{LabelClaude, LabelDefault}},
 		{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb", Title: "two", Labels: []string{LabelClaude, LabelDefault}},
@@ -268,7 +336,10 @@ func TestPRPollerProbesFirstTargetPerModelViaWorkflowTimerAndSkipsRest(t *testin
 	listed := ListOpenPRsResult{Repos: []string{"o/a"}, PRs: prs, Targets: TargetsForPRs(prs, testRules), MaxDiffBytes: 500_000}
 	require.Len(t, listed.Targets, 4) // pr1:default, pr1:claude, pr2:default, pr2:claude
 	firstBatch := []ReviewTarget{listed.Targets[0], listed.Targets[1]}
+	claudeOnly := []ReviewTarget{listed.Targets[1]}
 	restGrok := []ReviewTarget{listed.Targets[2]}
+	grokKey := cooldownKey(reviewerBackendCursor, "grok-4.7")
+	claudeKey := cooldownKey(reviewerBackendCursor, "claude-opus-5-5-high")
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
@@ -276,18 +347,24 @@ func TestPRPollerProbesFirstTargetPerModelViaWorkflowTimerAndSkipsRest(t *testin
 	env.RegisterActivity(a)
 	env.OnActivity(a.ListOpenPRs, mock.Anything).Return(listed, nil).Once()
 	env.OnActivity(a.LastReviewedTargets, mock.Anything, listed.Targets).Return(map[string]Reviewed{}, nil).Once()
-	// Initial check: no active cooldowns.
 	env.OnActivity(a.UsageLimitCooldowns, mock.Anything, listed.Targets).Return(map[string]ModelCooldown{}, nil).Once()
-	// First batch: one probe per model (pr1:default, pr1:claude).
 	env.OnActivity(a.StartReviewTargets, mock.Anything, firstBatch).Return([]string{firstBatch[0].Key(), firstBatch[1].Key()}, nil).Once()
-	// After workflow.Sleep probe timer: claude hit a usage limit; grok stayed healthy.
-	env.OnActivity(a.UsageLimitCooldowns, mock.Anything, firstBatch).Return(map[string]ModelCooldown{
-		cooldownKey(reviewerBackendCursor, "claude-opus-5-5-high"): {
-			Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", Remaining: 59 * time.Minute,
-		},
+
+	// Tick 1 (15s): both probes still running -> neither rest batch launches.
+	env.OnActivity(a.CheckProbeTargets, mock.Anything, firstBatch).Return(map[string]ProbeOutcome{
+		grokKey:   {Backend: reviewerBackendCursor, Model: "grok-4.7", State: ProbeStateRunning},
+		claudeKey: {Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", State: ProbeStateRunning},
 	}, nil).Once()
-	// Second batch: only pr2:default launches; pr2:claude is skipped and counted.
+	// Tick 2 (30s): grok completed, claude still running (e.g. slow FetchDiff + cold start) -> only grok fans out.
+	env.OnActivity(a.CheckProbeTargets, mock.Anything, firstBatch).Return(map[string]ProbeOutcome{
+		grokKey:   {Backend: reviewerBackendCursor, Model: "grok-4.7", State: ProbeStateReady},
+		claudeKey: {Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", State: ProbeStateRunning},
+	}, nil).Once()
 	env.OnActivity(a.StartReviewTargets, mock.Anything, restGrok).Return([]string{restGrok[0].Key()}, nil).Once()
+	// Tick 3 (45s): claude fails with usage_limit -> pr2:claude is skipped, never launched.
+	env.OnActivity(a.CheckProbeTargets, mock.Anything, claudeOnly).Return(map[string]ProbeOutcome{
+		claudeKey: {Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", State: ProbeStateUsageLimit, Remaining: 59 * time.Minute},
+	}, nil).Once()
 
 	env.ExecuteWorkflow(PRPollerWorkflow)
 	require.NoError(t, env.GetWorkflowError())
@@ -295,5 +372,46 @@ func TestPRPollerProbesFirstTargetPerModelViaWorkflowTimerAndSkipsRest(t *testin
 	require.NoError(t, env.GetWorkflowResult(&summary))
 	require.Equal(t, []string{firstBatch[0].Key(), firstBatch[1].Key(), restGrok[0].Key()}, summary.Triggered)
 	require.Equal(t, 1, summary.SkippedUsageLimit)
+	require.Equal(t, 0, summary.Deferred)
+	env.AssertExpectations(t)
+}
+
+func TestPRPollerDefersBatchWhenProbeStillRunningAtWaitCap(t *testing.T) {
+	oldInterval, oldMax := usageLimitProbeInterval, usageLimitProbeMaxWait
+	usageLimitProbeInterval = 15 * time.Second
+	usageLimitProbeMaxWait = 30 * time.Second
+	t.Cleanup(func() {
+		usageLimitProbeInterval = oldInterval
+		usageLimitProbeMaxWait = oldMax
+	})
+
+	prs := []PRInfo{
+		{Repo: "o/a", PRNumber: 1, HeadSHA: "aaa", Labels: []string{LabelClaude}},
+		{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb", Labels: []string{LabelClaude}},
+	}
+	listed := ListOpenPRsResult{Repos: []string{"o/a"}, PRs: prs, Targets: TargetsForPRs(prs, testRules), MaxDiffBytes: 500_000}
+	firstBatch := []ReviewTarget{listed.Targets[0]}
+	claudeKey := cooldownKey(reviewerBackendCursor, "claude-opus-5-5-high")
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	a := &Activities{}
+	env.RegisterActivity(a)
+	env.OnActivity(a.ListOpenPRs, mock.Anything).Return(listed, nil).Once()
+	env.OnActivity(a.LastReviewedTargets, mock.Anything, listed.Targets).Return(map[string]Reviewed{}, nil).Once()
+	env.OnActivity(a.UsageLimitCooldowns, mock.Anything, listed.Targets).Return(map[string]ModelCooldown{}, nil).Once()
+	env.OnActivity(a.StartReviewTargets, mock.Anything, firstBatch).Return([]string{firstBatch[0].Key()}, nil).Once()
+	// Probe stays running through the entire wait cap: restBatch must NOT be launched.
+	env.OnActivity(a.CheckProbeTargets, mock.Anything, firstBatch).Return(map[string]ProbeOutcome{
+		claudeKey: {Backend: reviewerBackendCursor, Model: "claude-opus-5-5-high", State: ProbeStateRunning},
+	}, nil).Twice()
+
+	env.ExecuteWorkflow(PRPollerWorkflow)
+	require.NoError(t, env.GetWorkflowError())
+	var summary PollSummary
+	require.NoError(t, env.GetWorkflowResult(&summary))
+	require.Equal(t, []string{firstBatch[0].Key()}, summary.Triggered)
+	require.Equal(t, 0, summary.SkippedUsageLimit)
+	require.Equal(t, 1, summary.Deferred)
 	env.AssertExpectations(t)
 }

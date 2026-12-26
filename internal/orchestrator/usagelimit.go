@@ -24,13 +24,28 @@ const (
 	// reviews for a model/backend after a ReviewerUsageLimit failure.
 	DefaultUsageLimitCooldown = time.Hour
 	reviewerBackendCursor     = telemetry.ProviderCursor
+
+	ProbeStateRunning    = "running"
+	ProbeStateReady      = "ready"
+	ProbeStateUsageLimit = "usage_limit"
 )
 
-// usageLimitProbeTimeout is how long PRPollerWorkflow sleeps in a workflow
-// timer after launching the first review of a model before checking whether
-// it failed fast with ReviewerUsageLimit and fanning out the rest of that
-// model's batch.
-var usageLimitProbeTimeout = 30 * time.Second
+// usageLimitProbeInterval and usageLimitProbeMaxWait bound PRPollerWorkflow's
+// workflow-timer polling loop after launching the first review per model.
+// Probes that are still running at the cap are treated as inconclusive (their
+// remaining batch is deferred to the next poll rather than fanned out).
+var (
+	usageLimitProbeInterval = 15 * time.Second
+	usageLimitProbeMaxWait  = 5 * time.Minute
+)
+
+// ProbeOutcome reports the observed state of one per-model probe workflow.
+type ProbeOutcome struct {
+	Backend   string        `json:"backend"`
+	Model     string        `json:"model"`
+	State     string        `json:"state"`
+	Remaining time.Duration `json:"remaining,omitempty"`
+}
 
 // ModelCooldown is an active usage-limit circuit breaker for one backend/model.
 type ModelCooldown struct {
@@ -168,8 +183,8 @@ func (a *Activities) UsageLimitCooldowns(ctx context.Context, targets []ReviewTa
 		if !closeTime.IsZero() && now.Sub(closeTime) > cooldown {
 			return
 		}
-		model, backend, failedAt, hit := a.usageLimitFailure(ctx, workflowID, runID)
-		if !hit {
+		model, backend, failedAt, hit, uerr := a.usageLimitFailure(ctx, workflowID, runID)
+		if uerr != nil || !hit {
 			return
 		}
 		if failedAt.IsZero() {
@@ -267,17 +282,17 @@ func (a *Activities) forEachFailedReview(ctx context.Context, since time.Time, f
 	}
 }
 
-func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID string) (model, backend string, failedAt time.Time, hit bool) {
+func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID string) (model, backend string, failedAt time.Time, hit bool, err error) {
 	backend = reviewerBackendCursor
 	model = modelFromWorkflowID(workflowID, a.Review.Labels)
 	// Fetch only the close event so PR diffs stored in earlier history events
 	// are never downloaded into the orchestrator pod.
 	iter := a.Temporal.GetWorkflowHistory(ctx, workflowID, runID, false, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
 	for iter.HasNext() {
-		event, err := iter.Next()
-		if err != nil {
-			activityWarn(ctx, "reading workflow history failed", "workflow", workflowID, "error", err.Error())
-			return model, backend, failedAt, false
+		event, nextErr := iter.Next()
+		if nextErr != nil {
+			activityWarn(ctx, "reading workflow history failed", "workflow", workflowID, "error", nextErr.Error())
+			return model, backend, failedAt, false, nextErr
 		}
 		if failed := event.GetWorkflowExecutionFailedEventAttributes(); failed != nil {
 			if event.GetEventTime() != nil {
@@ -293,7 +308,80 @@ func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID st
 	if model == "" {
 		model = "unknown"
 	}
-	return model, backend, failedAt, hit
+	return model, backend, failedAt, hit, nil
+}
+
+// CheckProbeTargets inspects the current execution status of each per-model
+// probe workflow started by PRPollerWorkflow. Running or unreadable workflows
+// stay ProbeStateRunning (fail-closed) so the poller never fans out a batch
+// while the probe could still hit a usage limit.
+func (a *Activities) CheckProbeTargets(ctx context.Context, targets []ReviewTarget) (out map[string]ProbeOutcome, err error) {
+	telemetry.RecordAttemptStarted(ctx, "CheckProbeTargets", telemetry.Correlation{}, attemptAttrs(ctx)...)
+	defer func() {
+		outcome := telemetry.OutcomeReviewed
+		if err != nil {
+			outcome = telemetry.OutcomeFailed
+		}
+		telemetry.RecordAttemptFinished(ctx, "CheckProbeTargets", outcome, telemetry.Classify(err, ""), telemetry.Correlation{}, attemptAttrs(ctx)...)
+	}()
+	out = map[string]ProbeOutcome{}
+	cooldown, cerr := a.Poller.UsageLimitCooldownDuration()
+	if cerr != nil {
+		cooldown = DefaultUsageLimitCooldown
+	}
+	now := time.Now()
+	for _, t := range targets {
+		heartbeat(ctx, "probe:"+t.Key())
+		backend := targetBackend(t)
+		key := cooldownKey(backend, t.Model)
+		if a.Temporal == nil {
+			out[key] = ProbeOutcome{Backend: backend, Model: t.Model, State: ProbeStateReady}
+			continue
+		}
+		outcome := ProbeOutcome{Backend: backend, Model: t.Model, State: ProbeStateRunning}
+		desc, derr := a.Temporal.DescribeWorkflowExecution(ctx, t.Key(), "")
+		if derr != nil {
+			activityWarn(ctx, "probe workflow describe failed; treating probe as running", "workflow", t.Key(), "error", derr.Error())
+			out[key] = outcome
+			continue
+		}
+		info := desc.GetWorkflowExecutionInfo()
+		if info == nil {
+			out[key] = outcome
+			continue
+		}
+		switch info.GetStatus() {
+		case enums.WORKFLOW_EXECUTION_STATUS_RUNNING, enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW:
+			out[key] = outcome
+		case enums.WORKFLOW_EXECUTION_STATUS_FAILED:
+			runID := ""
+			if exec := info.GetExecution(); exec != nil {
+				runID = exec.GetRunId()
+			}
+			_, _, failedAt, hit, herr := a.usageLimitFailure(ctx, t.Key(), runID)
+			if herr != nil {
+				out[key] = outcome
+				continue
+			}
+			if hit {
+				remaining := cooldown
+				if !failedAt.IsZero() {
+					if r := failedAt.Add(cooldown).Sub(now); r > 0 {
+						remaining = r
+					}
+				}
+				outcome.State = ProbeStateUsageLimit
+				outcome.Remaining = remaining
+			} else {
+				outcome.State = ProbeStateReady
+			}
+			out[key] = outcome
+		default:
+			outcome.State = ProbeStateReady
+			out[key] = outcome
+		}
+	}
+	return out, nil
 }
 
 func failureUsageLimit(f *failure.Failure) (hit bool, model string) {

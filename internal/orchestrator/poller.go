@@ -90,6 +90,9 @@ type PollSummary struct {
 	// SkippedUsageLimit is how many targets were not launched because their
 	// model/backend is inside a usage-limit cooldown.
 	SkippedUsageLimit int `json:"skippedUsageLimit,omitempty"`
+	// Deferred is how many targets were left for the next poll because their
+	// model/backend probe workflow was still running at the probe wait cap.
+	Deferred int `json:"deferred,omitempty"`
 }
 
 // ListOpenPRsResult is returned by the ListOpenPRs activity.
@@ -187,27 +190,79 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 				}
 				summary.Triggered = append(summary.Triggered, firstTriggered...)
 				if len(restBatch) > 0 {
-					// Wait in workflow timer (not an activity) so worker
-					// activity slots stay free for the probe reviews to run.
-					if err := workflow.Sleep(ctx, usageLimitProbeTimeout); err != nil {
-						return summary, err
+					// Group remaining targets by (backend, model) in deterministic order
+					// and only wait on probes whose model has remaining targets.
+					restByKey := map[string][]ReviewTarget{}
+					var pending []string
+					for _, t := range restBatch {
+						key := cooldownKey(targetBackend(t), t.Model)
+						if _, seen := restByKey[key]; !seen {
+							pending = append(pending, key)
+						}
+						restByKey[key] = append(restByKey[key], t)
 					}
-					var probeCooldowns map[string]ModelCooldown
-					if err := workflow.ExecuteActivity(actx, a.UsageLimitCooldowns, firstBatch).Get(ctx, &probeCooldowns); err != nil {
-						return summary, err
+					probeByKey := map[string]ReviewTarget{}
+					for _, t := range firstBatch {
+						key := cooldownKey(targetBackend(t), t.Model)
+						if _, needed := restByKey[key]; needed {
+							probeByKey[key] = t
+						}
 					}
-					restLaunch, restSkipped := SplitTargetsByCooldown(restBatch, probeCooldowns)
-					for _, s := range restSkipped {
-						summary.SkippedUsageLimit += s.Count
-						workflow.GetLogger(ctx).Info("pr-poller skip usage-limit cooldown",
-							"backend", s.Backend, "model", s.Model, "cooldownRemaining", s.Remaining.String(), "skippedPRs", s.Count)
-					}
-					if len(restLaunch) > 0 {
-						var restTriggered []string
-						if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, restLaunch).Get(ctx, &restTriggered); err != nil {
+
+					// Poll probe workflows using workflow timers (holding zero
+					// worker activity slots) until each probe reaches a terminal
+					// state or the wait cap expires. Still-running probes are
+					// treated as inconclusive and their remaining batch is
+					// deferred to the next poll rather than fanned out.
+					deadline := workflow.Now(ctx).Add(usageLimitProbeMaxWait)
+					for len(pending) > 0 {
+						if err := workflow.Sleep(ctx, usageLimitProbeInterval); err != nil {
 							return summary, err
 						}
-						summary.Triggered = append(summary.Triggered, restTriggered...)
+						probes := make([]ReviewTarget, 0, len(pending))
+						for _, key := range pending {
+							probes = append(probes, probeByKey[key])
+						}
+						var outcomes map[string]ProbeOutcome
+						if err := workflow.ExecuteActivity(actx, a.CheckProbeTargets, probes).Get(ctx, &outcomes); err != nil {
+							return summary, err
+						}
+						var readyTargets []ReviewTarget
+						var nextPending []string
+						for _, key := range pending {
+							outcome, ok := outcomes[key]
+							if !ok || outcome.State == ProbeStateRunning {
+								nextPending = append(nextPending, key)
+								continue
+							}
+							group := restByKey[key]
+							if outcome.State == ProbeStateUsageLimit {
+								summary.SkippedUsageLimit += len(group)
+								workflow.GetLogger(ctx).Info("pr-poller skip usage-limit cooldown",
+									"backend", outcome.Backend, "model", outcome.Model,
+									"cooldownRemaining", outcome.Remaining.String(), "skippedPRs", len(group))
+								continue
+							}
+							readyTargets = append(readyTargets, group...)
+						}
+						if len(readyTargets) > 0 {
+							var restTriggered []string
+							if err := workflow.ExecuteActivity(actx, a.StartReviewTargets, readyTargets).Get(ctx, &restTriggered); err != nil {
+								return summary, err
+							}
+							summary.Triggered = append(summary.Triggered, restTriggered...)
+						}
+						pending = nextPending
+						if len(pending) > 0 && !workflow.Now(ctx).Before(deadline) {
+							for _, key := range pending {
+								group := restByKey[key]
+								p := probeByKey[key]
+								summary.Deferred += len(group)
+								workflow.GetLogger(ctx).Info("pr-poller defer batch: probe still running",
+									"backend", targetBackend(p), "model", p.Model, "deferredPRs", len(group))
+							}
+							break
+						}
 					}
 				}
 			}
@@ -216,7 +271,7 @@ func PRPollerWorkflow(ctx workflow.Context) (PollSummary, error) {
 	workflow.GetLogger(ctx).Info("pr-poller run",
 		"repos", len(summary.Repos), "openPRs", summary.OpenPRs, "unlabeled", summary.Unlabeled, "targets", summary.Targets,
 		"triggered", strings.Join(summary.Triggered, ","), "unchanged", summary.Unchanged,
-		"skippedUsageLimit", summary.SkippedUsageLimit)
+		"skippedUsageLimit", summary.SkippedUsageLimit, "deferred", summary.Deferred)
 	return summary, nil
 }
 
