@@ -467,3 +467,25 @@ func TestFindReviewCommentUsesAppBotLogin(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, int64(2), got.ID)
 }
+
+func TestAppTokenProviderRateLimited403IsRetryable(t *testing.T) {
+	key := generateTestRSAKey(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	provider := &AppTokenProvider{
+		AppID: "12345", InstallationID: "99", Key: key,
+		APIBase: srv.URL, HTTP: srv.Client(),
+	}
+	_, err := provider.Token(context.Background())
+	require.Error(t, err)
+	require.False(t, nonRetryable(err), "rate-limited 403 on token exchange must be retryable: %v", err)
+
+	_, err = provider.CommentAuthor(context.Background())
+	require.Error(t, err)
+	require.False(t, nonRetryable(err), "rate-limited 403 on GET /app must be retryable: %v", err)
+}

@@ -213,7 +213,7 @@ const severityRules = `- Report real problems only: bugs, security issues (e.g. 
 func Prompt(in Input, diffFile string, withGateway bool) string {
 	var b strings.Builder
 	if in.followUp() {
-		fmt.Fprintf(&b, "You are a strict, senior code reviewer performing a follow-up review of repository %s, PR #%d", in.Repo, in.PRNumber)
+		fmt.Fprintf(&b, "You are a strict, senior code reviewer performing a follow-up review (repository %s, PR #%d", in.Repo, in.PRNumber)
 	} else {
 		fmt.Fprintf(&b, "You are a strict, senior code reviewer. Review the pull request diff in the file %s (repository %s, PR #%d", diffFile, in.Repo, in.PRNumber)
 	}
@@ -535,7 +535,8 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 	if in.followUp() && strings.TrimSpace(in.FullDiff) != "" {
 		if err := os.WriteFile(filepath.Join(ws, "pr-full.diff"), []byte(in.FullDiff), 0o600); err != nil {
 			logf("cannot write full diff: %v", err)
-			return ExitAgentFailed
+			telemetry.End(prep, err, "")
+			return finish(ExitAgentFailed, err)
 		}
 	}
 	if in.followUp() {
@@ -545,7 +546,8 @@ func Run(ctx context.Context, cfg Config, stdin io.Reader, stdout, stderr io.Wri
 		}
 		if err := os.WriteFile(filepath.Join(ws, "previous-findings.json"), rawFindings, 0o600); err != nil {
 			logf("cannot write previous findings: %v", err)
-			return ExitAgentFailed
+			telemetry.End(prep, err, "")
+			return finish(ExitAgentFailed, err)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(ws, ".cursor", "cli.json"), CLIPermissions(), 0o600); err != nil {

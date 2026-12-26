@@ -240,3 +240,61 @@ func TestSameSHA(t *testing.T) {
 	require.True(t, sameSHA("abcdef123456", "abcdef1"))
 	require.False(t, sameSHA("abcdef1", "fffffff"))
 }
+
+func TestPrepareFollowUpDoesNotTreatQuotedSkipTextAsSkipped(t *testing.T) {
+	f := newFakeCompareGitHub(t)
+	prev := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111",
+		Summary: `Reviewed followup.go where "Review skipped:" is checked.`,
+		Findings: []ReviewFinding{
+			{File: "internal/orchestrator/followup.go", Line: 66, Severity: "info", Message: `checks "Review skipped:"`},
+		},
+		LabelKey: "default",
+	})
+	f.comments = []issueComment{botComment(1, prev)}
+	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "ahead", AheadBy: 1}
+	f.compareDiff["aaaaaaa1111111...bbbbbbb2222222"] = "delta-diff"
+	a := followUpActivities(t, f)
+
+	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Equal(t, ReviewKindDelta, got.ReviewKind)
+	require.Equal(t, "delta-diff", got.DeltaDiff)
+}
+
+func TestPrepareFollowUpSkippedTrailerAndQuotedMarker(t *testing.T) {
+	skippedComment := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111", Summary: "Review skipped: diff too large", Skipped: "diff too large", LabelKey: "default",
+	})
+	require.Contains(t, skippedComment, SkippedMarker)
+
+	// A real skipped comment with the dedicated trailer falls back to full review.
+	f := newFakeCompareGitHub(t)
+	f.comments = []issueComment{botComment(1, skippedComment)}
+	a := followUpActivities(t, f)
+	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Empty(t, got.ReviewKind)
+	require.Equal(t, 0, f.compareCalls)
+
+	// Legacy skipped comments without SkippedMarker still fall back to full review.
+	legacy := strings.ReplaceAll(skippedComment, SkippedMarker, "")
+	f.comments = []issueComment{botComment(1, legacy)}
+	got = runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Empty(t, got.ReviewKind)
+	require.Equal(t, 0, f.compareCalls)
+
+	// A completed review whose summary or findings quote SkippedMarker still delta-reviews.
+	completedQuotingMarker := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111",
+		Summary: "Checked skip marker handling:\n" + SkippedMarker + "\nLooks good.",
+		Findings: []ReviewFinding{
+			{File: "internal/orchestrator/followup.go", Line: 66, Severity: "info", Message: "quotes " + SkippedMarker},
+		},
+		LabelKey: "default",
+	})
+	f.comments = []issueComment{botComment(1, completedQuotingMarker)}
+	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "ahead", AheadBy: 1}
+	f.compareDiff["aaaaaaa1111111...bbbbbbb2222222"] = "delta-diff"
+	got = runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Equal(t, ReviewKindDelta, got.ReviewKind)
+	require.Equal(t, "delta-diff", got.DeltaDiff)
+}

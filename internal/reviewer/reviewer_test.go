@@ -221,6 +221,7 @@ func TestPromptFollowUpReviewIsDeltaAware(t *testing.T) {
 	}
 	prompt := Prompt(in, "delta.diff", true)
 	require.Contains(t, prompt, "follow-up review")
+	require.Contains(t, prompt, "(repository o/r, PR #7, title \"Add cache\").")
 	require.Contains(t, prompt, "previous AgentFlow review covered commit aaaaaaa1111111")
 	require.Contains(t, prompt, "delta.diff is the commit delta")
 	require.Contains(t, prompt, "pr-full.diff is the current full pull request diff")

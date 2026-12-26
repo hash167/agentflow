@@ -164,7 +164,7 @@ This still uses the poller's GitHub credential, allowlist, draft setting, and la
 
 ## Deployment
 
-One multi-stage `Dockerfile` builds all four static binaries into a single distroless image (gateway is the entrypoint; the orchestrator deployment overrides `command`). Two supported paths:
+One multi-stage `Dockerfile` builds all five static binaries into a single image (gateway is the entrypoint; the orchestrator deployment overrides `command`). Two supported paths:
 
 ### Option 1: Kubernetes (`deploy/k8s/`)
 

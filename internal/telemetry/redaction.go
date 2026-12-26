@@ -59,10 +59,17 @@ func Truncate(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
 	}
-	if !utf8.ValidString(s[:max]) {
-		for max > 0 && !utf8.ValidString(s[:max]) {
-			max--
+	// Back up only past a split multi-byte UTF-8 rune (at most 3 bytes),
+	// rather than walking back to an unrelated invalid byte earlier in s.
+	end := max
+	for i := 0; i < utf8.UTFMax && end > 0; i++ {
+		if utf8.RuneStart(s[end]) {
+			break
 		}
+		end--
+	}
+	if end < max && utf8.RuneStart(s[end]) && !utf8.ValidString(s[end:max]) {
+		return s[:end] + "…"
 	}
 	return s[:max] + "…"
 }
@@ -76,6 +83,12 @@ func SafeStderr(s string) string {
 }
 
 func blockedAttrKey(key string) bool {
+	if key == AttrPromptHash || key == AttrPromptVersion {
+		return false
+	}
+	if strings.Contains(strings.ToLower(key), "prompt") {
+		return true
+	}
 	return blockedKey.MatchString(key)
 }
 

@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -105,11 +106,11 @@ func buildMCPServer(
 					attribute.String(telemetry.AttrGatewayPrincipal, principal.Name),
 					attribute.String(telemetry.AttrGatewayPolicy, "allowed"),
 				)
-				_, upSpan := telemetry.Start(ctx, telemetry.SpanGatewayUpstream,
+				upCtx, upSpan := telemetry.Start(ctx, telemetry.SpanGatewayUpstream,
 					attribute.String(telemetry.AttrGatewayUpstream, upstreamName),
 					attribute.String(telemetry.AttrToolName, toolName),
 				)
-				result, err := upstreams.CallTool(ctx, upstreamName, toolName, req.Params.Arguments)
+				result, err := upstreams.CallTool(upCtx, upstreamName, toolName, req.Params.Arguments)
 				durationMs := time.Since(started).Milliseconds()
 				span.SetAttributes(attribute.Int64(telemetry.AttrToolDurationMS, durationMs))
 				if err != nil {
@@ -127,7 +128,7 @@ func buildMCPServer(
 					telemetry.End(span, err, "")
 					return denialResult("Upstream error"), nil
 				}
-				ok := !result.IsError
+				ok := result != nil && !result.IsError
 				auditLog.Log(audit.Entry{
 					Event:      audit.EventToolCall,
 					Principal:  principal.Name,
@@ -154,13 +155,19 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+func lookupAPIKey(keys []config.APIKey, token string) *config.APIKey {
+	tokenBytes := []byte(token)
+	var match *config.APIKey
+	for i := range keys {
+		if subtle.ConstantTimeCompare([]byte(keys[i].Key), tokenBytes) == 1 {
+			match = &keys[i]
+		}
+	}
+	return match
+}
+
 // NewHandler returns the gateway's root http.Handler.
 func NewHandler(cfg *config.Config, upstreams *upstream.Manager, auditLog *audit.Logger) http.Handler {
-	keysByValue := map[string]*config.APIKey{}
-	for i := range cfg.APIKeys {
-		keysByValue[cfg.APIKeys[i].Key] = &cfg.APIKeys[i]
-	}
-
 	mcpHandler := mcp.NewStreamableHTTPHandler(
 		func(req *http.Request) *mcp.Server {
 			principal := principalFrom(req.Context())
@@ -171,7 +178,10 @@ func NewHandler(cfg *config.Config, upstreams *upstream.Manager, auditLog *audit
 
 	authenticated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, hasBearer := bearerToken(r)
-		principal := keysByValue[token]
+		var principal *config.APIKey
+		if hasBearer {
+			principal = lookupAPIKey(cfg.APIKeys, token)
+		}
 		if !hasBearer || principal == nil {
 			auditLog.Log(audit.Entry{Event: audit.EventAuthFailed})
 			_, span := telemetry.Start(r.Context(), telemetry.SpanExecuteTool,

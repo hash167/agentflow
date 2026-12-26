@@ -168,3 +168,13 @@ func TestReviewTimeoutsRejectActivityNotAboveReviewer(t *testing.T) {
 		require.Error(t, err, body)
 	}
 }
+
+func TestMaxDiffBytesRejectsNonPositive(t *testing.T) {
+	for _, body := range []string{
+		`{"review":{"reviewerCommand":["x"],"maxDiffBytes":0}}`,
+		`{"review":{"reviewerCommand":["x"],"maxDiffBytes":-1}}`,
+	} {
+		_, err := LoadConfig(writeConfig(t, body))
+		require.Error(t, err, body)
+	}
+}

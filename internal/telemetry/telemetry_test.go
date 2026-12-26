@@ -3,6 +3,8 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -259,4 +261,65 @@ func TestInitInvalidEndpointFallsBack(t *testing.T) {
 	span.End()
 	h.ForceFlush(50 * time.Millisecond)
 	h.Shutdown(50 * time.Millisecond)
+}
+
+func TestTruncateUTF8(t *testing.T) {
+	require.Equal(t, "…", Truncate("éabc", 1))
+	require.Equal(t, "a…", Truncate("aé!", 2))
+	require.Equal(t, "aé…", Truncate("aé!", 3))
+	require.Equal(t, "aé!", Truncate("aé!", 4))
+	// Pre-existing invalid UTF-8 bytes must not collapse the whole string.
+	require.Equal(t, "\xffhe…", Truncate("\xffhello", 3))
+	require.Equal(t, "\x80…", Truncate("\x80\x80abc", 1))
+}
+
+func TestNewExporterHTTPWithPathAndTrailingSlash(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, endpoint := range []string{
+		srv.URL,
+		srv.URL + "/v1/traces",
+		srv.URL + "/v1/traces/",
+		strings.TrimPrefix(srv.URL, "http://"),
+	} {
+		exp, err := newExporter(context.Background(), endpoint, "http/protobuf")
+		require.NoError(t, err, endpoint)
+		require.NotNil(t, exp)
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		_, span := tp.Tracer("test").Start(context.Background(), "ping")
+		span.End()
+		require.NoError(t, tp.Shutdown(context.Background()))
+	}
+	require.Equal(t, []string{"/v1/traces", "/v1/traces", "/v1/traces", "/v1/traces"}, paths)
+}
+
+func TestEnsureURLPort443Only(t *testing.T) {
+	require.Equal(t, "https://api.honeycomb.io:443", ensureURL("api.honeycomb.io:443"))
+	require.Equal(t, "https://api.honeycomb.io:443/v1/traces", ensureURL("api.honeycomb.io:443/v1/traces"))
+	require.Equal(t, "http://collector:8443", ensureURL("collector:8443"))
+	require.Equal(t, "http://collector:1443", ensureURL("collector:1443"))
+	require.Equal(t, "http://otel-443.internal:4318", ensureURL("otel-443.internal:4318"))
+	require.Equal(t, "https://collector:8443/v1/traces", ensureURL("https://collector:8443/v1/traces"))
+	require.Equal(t, "http://collector:443/v1/traces", ensureURL("http://collector:443/v1/traces"))
+}
+
+func TestSanitizeBlocksPromptSubkeysExceptTemplateMetadata(t *testing.T) {
+	got := Sanitize([]attribute.KeyValue{
+		attribute.String(AttrPromptHash, "abc123"),
+		attribute.String(AttrPromptVersion, "v1"),
+		attribute.String("gen_ai.prompt.0.content", "secret prompt"),
+		attribute.String("prompt_text", "secret prompt"),
+		attribute.String("system_prompt.content", "secret prompt"),
+		attribute.String("user_prompt_body", "secret prompt"),
+	})
+	keys := make([]string, 0, len(got))
+	for _, a := range got {
+		keys = append(keys, string(a.Key))
+	}
+	require.Equal(t, []string{AttrPromptHash, AttrPromptVersion}, keys)
 }
