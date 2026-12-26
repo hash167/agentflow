@@ -153,17 +153,13 @@ func trimCommand(cmd []string) []string {
 	if len(cmd) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(cmd))
-	for _, part := range cmd {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		out = append(out, part)
-	}
-	if len(out) == 0 {
+	bin := strings.TrimSpace(cmd[0])
+	if bin == "" {
 		return nil
 	}
+	out := make([]string, len(cmd))
+	out[0] = bin
+	copy(out[1:], cmd[1:])
 	return out
 }
 

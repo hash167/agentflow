@@ -54,6 +54,10 @@ func TestLabelReviewerCommandOverrideAndFallback(t *testing.T) {
 	require.Empty(t, cfg.Review.Labels[0].ReviewerCommand)
 	require.Equal(t, []string{"/app/antigravity-reviewer"}, cfg.Review.Labels[1].ReviewerCommand)
 
+	cfg, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"labels":[{"label":"agentic-review-antigravity","key":"antigravity","reviewerCommand":["/app/antigravity-reviewer","--prefix",""]}]}}`))
+	require.NoError(t, err)
+	require.Equal(t, []string{"/app/antigravity-reviewer", "--prefix", ""}, cfg.Review.ReviewerCommandFor("antigravity"))
+
 	_, err = LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"],"labels":[{"label":"agentic-review-antigravity","key":"antigravity","reviewerCommand":["  "]}]}}`))
 	require.Error(t, err)
 }

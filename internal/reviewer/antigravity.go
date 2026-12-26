@@ -30,10 +30,11 @@ const (
 	GeminiAPIKeyEnv           = "GEMINI_API_KEY"
 	AntigravityModelEnv       = "ANTIGRAVITY_REVIEW_MODEL"
 	AntigravityTimeoutEnv     = "ANTIGRAVITY_REVIEW_TIMEOUT"
-	agyMCPConfigRel           = ".agents/mcp_config.json"
+	agyMCPConfigRel           = ".gemini/config/mcp_config.json"
 	agySettingsRel            = ".gemini/antigravity-cli/settings.json"
 	agyAuthArchiveName        = "gemini.tgz"
 	agySuccessStatus          = "SUCCESS"
+	maxAuthArchiveFileBytes   = 50 << 20
 )
 
 // AntigravityConfig is read from the environment by AntigravityFromEnv.
@@ -93,9 +94,10 @@ func AntigravityFromEnv() AntigravityConfig {
 	return cfg
 }
 
-// AntigravityMCPConfig returns workspace .agents/mcp_config.json. agy does not
-// expand ${env:...} placeholders, so the gateway key is resolved from the
-// process environment into this isolated, 0600 file (deleted with the workdir).
+// AntigravityMCPConfig returns isolated HOME/.gemini/config/mcp_config.json.
+// agy does not expand ${env:...} placeholders, so the gateway key is resolved
+// from the process environment into this isolated 0600 file outside the
+// workspace (and deleted with the temp workdir).
 func AntigravityMCPConfig(url, key, traceparent string) []byte {
 	headers := map[string]string{}
 	if key != "" {
@@ -117,17 +119,19 @@ func AntigravityMCPConfig(url, key, traceparent string) []byte {
 }
 
 // AntigravitySettings returns session settings: sandbox on, writes/commands
-// denied, reads and the review gateway MCP tools allowed. When geminiAPIKey
-// is true, modelProvider is set so GEMINI_API_KEY is actually used.
+// denied, non-workspace access disabled, reads and the review gateway MCP
+// tools allowed. When geminiAPIKey is true, modelProvider is set so
+// GEMINI_API_KEY is actually used.
 func AntigravitySettings(geminiAPIKey, withGateway bool) []byte {
 	allow := []string{"read_file(*)"}
 	if withGateway {
 		allow = append(allow, "mcp("+MCPServerName+"/*)")
 	}
 	cfg := map[string]any{
-		"agentMode":             "",
-		"toolPermission":        "request-review",
-		"enableTerminalSandbox": true,
+		"agentMode":               "",
+		"toolPermission":          "request-review",
+		"enableTerminalSandbox":   true,
+		"allowNonWorkspaceAccess": false,
 		"permissions": map[string]any{
 			"allow": allow,
 			"deny":  []string{"write_file(*)", "command(*)", "execute_url(*)", "read_url(*)"},
@@ -173,16 +177,26 @@ func formatPrintTimeout(d time.Duration) string {
 }
 
 // ParseAgyEnvelope unwraps the JSON object agy printed on stdout.
+// It tries the full output first (supporting pretty-printed multi-line JSON),
+// falling back to the final non-empty line if stray log lines precede JSON.
 func ParseAgyEnvelope(stdout []byte) (AgyEnvelope, error) {
 	trimmed := bytes.TrimSpace(stdout)
 	if len(trimmed) == 0 {
 		return AgyEnvelope{}, fmt.Errorf("%w: agy printed no JSON envelope", ErrInvalidOutput)
 	}
-	if i := bytes.LastIndexByte(trimmed, '\n'); i >= 0 {
-		trimmed = bytes.TrimSpace(trimmed[i+1:])
-	}
 	var env AgyEnvelope
-	if err := json.Unmarshal(trimmed, &env); err != nil {
+	err := json.Unmarshal(trimmed, &env)
+	if err != nil {
+		if i := bytes.LastIndexByte(trimmed, '\n'); i >= 0 {
+			last := bytes.TrimSpace(trimmed[i+1:])
+			var lastEnv AgyEnvelope
+			if lastErr := json.Unmarshal(last, &lastEnv); lastErr == nil {
+				env = lastEnv
+				err = nil
+			}
+		}
+	}
+	if err != nil {
 		return AgyEnvelope{}, fmt.Errorf("%w: agy did not print a JSON result envelope: %v", ErrInvalidOutput, err)
 	}
 	if env.Status == "" && env.Response == "" && env.Error == "" {
@@ -224,6 +238,8 @@ func PrepareAntigravityHome(home, authDir string, geminiAPIKey, withGateway bool
 			return "", err
 		}
 	}
+	// Never inherit personal MCP servers from the auth cache into an untrusted review.
+	_ = os.Remove(filepath.Join(home, agyMCPConfigRel))
 	settingsPath = filepath.Join(home, agySettingsRel)
 	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
 		return "", err
@@ -331,8 +347,10 @@ func extractGeminiArchive(archive, dest string) error {
 			return err
 		}
 		name := filepath.Clean(hdr.Name)
+		if name == ".gemini" {
+			continue
+		}
 		name = strings.TrimPrefix(name, ".gemini/")
-		name = strings.TrimPrefix(name, ".gemini")
 		name = strings.TrimPrefix(name, string(os.PathSeparator))
 		if name == "" || name == "." {
 			continue
@@ -349,7 +367,7 @@ func extractGeminiArchive(archive, dest string) error {
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}
@@ -357,7 +375,7 @@ func extractGeminiArchive(archive, dest string) error {
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(out, tr)
+			n, copyErr := io.Copy(out, io.LimitReader(tr, maxAuthArchiveFileBytes+1))
 			closeErr := out.Close()
 			if copyErr != nil {
 				return copyErr
@@ -365,13 +383,24 @@ func extractGeminiArchive(archive, dest string) error {
 			if closeErr != nil {
 				return closeErr
 			}
+			if n > maxAuthArchiveFileBytes {
+				return fmt.Errorf("archive entry %q exceeds maximum file size", hdr.Name)
+			}
 		}
 	}
 }
 
 func authDirHasFiles(authDir string) bool {
 	entries, err := os.ReadDir(authDir)
-	return err == nil && len(entries) > 0
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "..") {
+			return true
+		}
+	}
+	return false
 }
 
 func antigravityAuthReady(authDir string, geminiAPIKey bool) error {
@@ -457,7 +486,7 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 	defer os.RemoveAll(workdir)
 	home := filepath.Join(workdir, ".home")
 	ws := filepath.Join(workdir, "ws")
-	for _, dir := range []string{home, filepath.Join(ws, ".agents")} {
+	for _, dir := range []string{home, ws} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			logf("cannot create %s: %v", dir, err)
 			telemetry.End(prep, err, "")
@@ -510,7 +539,12 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 		}
 	}
 	if gateway {
-		mcpPath := filepath.Join(ws, agyMCPConfigRel)
+		mcpPath := filepath.Join(home, agyMCPConfigRel)
+		if err := os.MkdirAll(filepath.Dir(mcpPath), 0o700); err != nil {
+			logf("cannot create mcp config dir: %v", err)
+			telemetry.End(prep, err, "")
+			return finish(ExitAgentFailed, err)
+		}
 		key := os.Getenv(cfg.GatewayKeyEnv)
 		traceparent := os.Getenv("TRACEPARENT")
 		if err := os.WriteFile(mcpPath, AntigravityMCPConfig(cfg.GatewayURL, key, traceparent), 0o600); err != nil {
@@ -534,7 +568,7 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 	if geminiKey {
 		extra = append(extra, GeminiAPIKeyEnv+"="+os.Getenv(GeminiAPIKeyEnv))
 	}
-	cmd.Env = telemetry.ChildEnv(IsolatedEnv(extra...), ctx, "antigravity-reviewer")
+	cmd.Env = telemetry.ChildEnv(isolatedAntigravityCLIEnv(extra...), ctx, "antigravity-reviewer")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
@@ -552,6 +586,7 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 	elapsed := time.Since(started).Round(time.Millisecond)
 	if cmd.Process != nil {
 		sub.SetAttributes(attribute.Int(telemetry.AttrProcessPID, cmd.Process.Pid))
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if runCtx.Err() == context.DeadlineExceeded {
 		logf("agy timed out after %s", cfg.Timeout)
@@ -572,16 +607,36 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 		}
 	}
 
-	if runErr != nil && parseErr != nil {
-		logf("agy failed after %s: %v", elapsed, runErr)
-		class := telemetry.Classify(runErr, "")
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			sub.SetAttributes(attribute.Int(telemetry.AttrProcessExit, exitErr.ExitCode()))
+		}
+		if parseErr != nil {
+			logf("agy failed after %s: %v", elapsed, runErr)
+			class := telemetry.Classify(runErr, "")
+			sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "agent_failed"), attribute.String(telemetry.AttrErrorClass, class))
+			telemetry.End(sub, runErr, "")
+			return finish(ExitAgentFailed, runErr)
+		}
+		// agy exited non-zero but still printed a JSON envelope (typically status: ERROR).
+		subErr := runErr
+		if env.Status != agySuccessStatus {
+			msg := strings.TrimSpace(env.Error)
+			if msg == "" {
+				msg = strings.TrimSpace(env.Response)
+			}
+			subErr = fmt.Errorf("agy status %s: %s", env.Status, telemetry.Truncate(telemetry.Redact(msg), 300))
+		}
+		class := telemetry.Classify(subErr, "")
 		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "agent_failed"), attribute.String(telemetry.AttrErrorClass, class))
-		telemetry.End(sub, runErr, "")
-		return finish(ExitAgentFailed, runErr)
+		telemetry.End(sub, subErr, "")
+		logf("%v", subErr)
+		return finish(ExitAgentFailed, subErr)
 	}
 	if parseErr != nil {
 		logf("%v", telemetry.Redact(parseErr.Error()))
-		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "invalid_output"))
+		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "invalid_output"), attribute.Int(telemetry.AttrProcessExit, 0))
 		telemetry.End(sub, parseErr, "")
 		return finish(ExitInvalidOutput, parseErr)
 	}

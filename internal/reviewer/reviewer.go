@@ -119,9 +119,41 @@ func envOr(name, fallback string) string {
 }
 
 // IsolatedEnv returns a subprocess environment that keeps only the variables
-// the reviewer CLIs need. Orchestrator secrets such as GITHUB_TOKEN
-// and WEBHOOK_TOKEN are omitted so a prompt-injected diff cannot leak them.
+// the Cursor CLI and reviewer need. Orchestrator secrets such as GITHUB_TOKEN,
+// WEBHOOK_TOKEN, and unrelated backend credentials (such as GEMINI_API_KEY)
+// are omitted so a prompt-injected diff cannot leak them.
 func IsolatedEnv(extra ...string) []string {
+	return isolatedEnv(
+		[]string{"CURSOR_API_KEY", "CURSOR_AGENT_BIN", "AGENTFLOW_GATEWAY_URL", "GATEWAY_REVIEWER_KEY"},
+		[]string{"CURSOR_"},
+		extra...,
+	)
+}
+
+// IsolatedAntigravityEnv returns a subprocess environment for antigravity-reviewer.
+// It keeps Antigravity and Gemini credentials while omitting orchestrator secrets
+// and Cursor credentials.
+func IsolatedAntigravityEnv(extra ...string) []string {
+	return isolatedEnv(
+		[]string{"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "ANTIGRAVITY_AUTH_DIR", "ANTIGRAVITY_AGENT_BIN", "AGENTFLOW_GATEWAY_URL", "GATEWAY_REVIEWER_KEY"},
+		[]string{"ANTIGRAVITY_", "AGY_"},
+		extra...,
+	)
+}
+
+// isolatedAntigravityCLIEnv returns the child environment for `agy` itself.
+// It omits ANTIGRAVITY_AUTH_DIR (already copied into isolated HOME/.gemini)
+// and GATEWAY_REVIEWER_KEY (already written to isolated HOME/.gemini/config/mcp_config.json)
+// as well as Cursor and orchestrator secrets.
+func isolatedAntigravityCLIEnv(extra ...string) []string {
+	return isolatedEnv(
+		[]string{"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"},
+		[]string{"AGY_"},
+		extra...,
+	)
+}
+
+func isolatedEnv(extraExact, extraPrefix []string, extra ...string) []string {
 	keepExact := map[string]struct{}{
 		"PATH": {}, "HOME": {}, "USER": {}, "LOGNAME": {}, "SHELL": {},
 		"LANG": {}, "TZ": {}, "TMPDIR": {}, "TMP": {}, "TEMP": {},
@@ -129,13 +161,12 @@ func IsolatedEnv(extra ...string) []string {
 		"HTTP_PROXY": {}, "HTTPS_PROXY": {}, "NO_PROXY": {},
 		"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
 		"NODE_EXTRA_CA_CERTS": {}, "XDG_RUNTIME_DIR": {},
-		"CURSOR_API_KEY": {}, "CURSOR_AGENT_BIN": {},
-		"GEMINI_API_KEY": {}, "GOOGLE_GEMINI_BASE_URL": {},
-		"ANTIGRAVITY_AUTH_DIR": {}, "ANTIGRAVITY_AGENT_BIN": {},
-		"AGENTFLOW_GATEWAY_URL": {}, "GATEWAY_REVIEWER_KEY": {},
 		"TRACEPARENT": {}, "TRACESTATE": {},
 	}
-	keepPrefix := []string{"CURSOR_", "ANTIGRAVITY_", "AGY_", "LC_", "XDG_", "OTEL_"}
+	for _, k := range extraExact {
+		keepExact[k] = struct{}{}
+	}
+	keepPrefix := append([]string{"LC_", "XDG_", "OTEL_"}, extraPrefix...)
 	var out []string
 	index := map[string]int{}
 	add := func(kv string) {

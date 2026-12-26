@@ -23,7 +23,8 @@
 #      (CURSOR_API_KEY runs the cursor-reviewer. GitHub App credentials, or
 #      GITHUB_TOKEN with `repo` scope, are used for diffs, comments and the
 #      pr-poller. Installation tokens list repos via /installation/repositories.)
-#      Optional Antigravity reviewer: after a one-time interactive `agy` login,
+#      Optional Antigravity reviewer: after a one-time `agy` login on a host
+#      without an OS keyring (desktop keyrings do not write OAuth tokens to ~/.gemini):
 #        tar -C "$HOME/.gemini" -czf /tmp/gemini.tgz .
 #        kubectl -n agent-gateway create secret generic antigravity-auth \
 #          --from-file=gemini.tgz=/tmp/gemini.tgz

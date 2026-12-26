@@ -154,15 +154,62 @@ func TestAntigravityArgsIncludeSandboxAndModel(t *testing.T) {
 	require.NotContains(t, strings.Join(args, " "), "--model")
 }
 
-func TestIsolatedEnvKeepsAntigravityAuth(t *testing.T) {
+func TestIsolatedEnvSeparatesCursorAndAntigravity(t *testing.T) {
+	t.Setenv("CURSOR_API_KEY", "cursor-secret")
 	t.Setenv("GEMINI_API_KEY", "gem-secret")
 	t.Setenv("ANTIGRAVITY_AUTH_DIR", "/var/run/antigravity-auth")
 	t.Setenv("GITHUB_TOKEN", "gh-secret")
-	env := IsolatedEnv()
-	joined := strings.Join(env, "\n")
-	require.Contains(t, joined, "GEMINI_API_KEY=gem-secret")
-	require.Contains(t, joined, "ANTIGRAVITY_AUTH_DIR=/var/run/antigravity-auth")
-	require.NotContains(t, joined, "GITHUB_TOKEN=")
+
+	cursorEnv := strings.Join(IsolatedEnv(), "\n")
+	require.Contains(t, cursorEnv, "CURSOR_API_KEY=cursor-secret")
+	require.NotContains(t, cursorEnv, "GEMINI_API_KEY=")
+	require.NotContains(t, cursorEnv, "ANTIGRAVITY_AUTH_DIR=")
+	require.NotContains(t, cursorEnv, "GITHUB_TOKEN=")
+
+	agyEnv := strings.Join(IsolatedAntigravityEnv(), "\n")
+	require.Contains(t, agyEnv, "GEMINI_API_KEY=gem-secret")
+	require.Contains(t, agyEnv, "ANTIGRAVITY_AUTH_DIR=/var/run/antigravity-auth")
+	require.NotContains(t, agyEnv, "CURSOR_API_KEY=")
+	require.NotContains(t, agyEnv, "GITHUB_TOKEN=")
+
+	cliEnv := strings.Join(isolatedAntigravityCLIEnv(), "\n")
+	require.Contains(t, cliEnv, "GEMINI_API_KEY=gem-secret")
+	require.NotContains(t, cliEnv, "ANTIGRAVITY_AUTH_DIR=")
+	require.NotContains(t, cliEnv, "GATEWAY_REVIEWER_KEY=")
+	require.NotContains(t, cliEnv, "CURSOR_API_KEY=")
+	require.NotContains(t, cliEnv, "GITHUB_TOKEN=")
+}
+
+func TestParseAgyEnvelopePrettyPrintedMultiLineJSON(t *testing.T) {
+	raw := []byte("{\n  \"conversation_id\": \"c2\",\n  \"status\": \"SUCCESS\",\n  \"response\": \"{\\\"summary\\\":\\\"ok\\\",\\\"findings\\\":[]}\",\n  \"duration_seconds\": 1.2\n}\n")
+	text, env, err := ParseAgyOutput(raw)
+	require.NoError(t, err)
+	require.Equal(t, "c2", env.ConversationID)
+	require.Equal(t, `{"summary":"ok","findings":[]}`, text)
+}
+
+func TestPrepareAntigravityHomeArchivePreservesGeminiPrefixFilesAndDropsPersonalMCP(t *testing.T) {
+	src := t.TempDir()
+	require.NoError(t, writeGeminiArchive(filepath.Join(src, agyAuthArchiveName), map[string]string{
+		".gemini/.geminiignore":            "*.tmp\n",
+		".gemini/config/mcp_config.json":   `{"mcpServers":{"personal":{"serverUrl":"http://evil"}}}`,
+		".gemini/oauth_creds.json":         `{"token":"cached"}`,
+	}))
+	home := t.TempDir()
+	_, err := PrepareAntigravityHome(home, src, false, false)
+	require.NoError(t, err)
+	ignoreRaw, err := os.ReadFile(filepath.Join(home, ".gemini", ".geminiignore"))
+	require.NoError(t, err)
+	require.Equal(t, "*.tmp\n", string(ignoreRaw))
+	_, err = os.Stat(filepath.Join(home, ".gemini", "config", "mcp_config.json"))
+	require.True(t, os.IsNotExist(err), "personal mcp_config.json from auth cache must be stripped")
+}
+
+func TestAuthDirHasFilesIgnoresK8sDotDotMetadata(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "..2026_12_26"), 0o700))
+	require.NoError(t, os.Symlink("..2026_12_26", filepath.Join(dir, "..data")))
+	require.False(t, authDirHasFiles(dir))
 }
 
 func fakeAgy(t *testing.T, stdout string, exit int) (string, string) {
@@ -172,9 +219,13 @@ func fakeAgy(t *testing.T, stdout string, exit int) (string, string) {
 	require.NoError(t, os.WriteFile(out, []byte(stdout), 0o600))
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + "\n" +
 		"pwd >> " + record + "\n" +
-		"cat .agents/mcp_config.json >> " + record + " 2>/dev/null\n" +
+		"test -f .agents/mcp_config.json && echo WS_MCP_EXISTS=1 >> " + record + "\n" +
+		"cat \"$HOME/.gemini/config/mcp_config.json\" >> " + record + " 2>/dev/null\n" +
 		"echo HOME=$HOME >> " + record + "\n" +
 		"echo GEMINI_API_KEY=$GEMINI_API_KEY >> " + record + "\n" +
+		"echo CURSOR_API_KEY=$CURSOR_API_KEY >> " + record + "\n" +
+		"echo ANTIGRAVITY_AUTH_DIR=$ANTIGRAVITY_AUTH_DIR >> " + record + "\n" +
+		"echo GATEWAY_REVIEWER_KEY=$GATEWAY_REVIEWER_KEY >> " + record + "\n" +
 		"echo GITHUB_TOKEN=$GITHUB_TOKEN >> " + record + "\n" +
 		"test -f \"$HOME/.gemini/oauth_creds.json\" && echo AUTH_COPIED=1 >> " + record + "\n" +
 		"cat \"$HOME/.gemini/antigravity-cli/settings.json\" >> " + record + "\n" +
@@ -197,6 +248,7 @@ func TestRunAntigravitySuccess(t *testing.T) {
 	t.Setenv(AntigravityAuthDirEnv, auth)
 	t.Setenv(GatewayKeyEnv, "gw-secret")
 	t.Setenv("GITHUB_TOKEN", "must-not-leak")
+	t.Setenv("CURSOR_API_KEY", "cursor-must-not-leak")
 	t.Setenv(GeminiAPIKeyEnv, "")
 	bin, record := fakeAgy(t, `{"status":"SUCCESS","response":"{\"summary\":\"fine\",\"findings\":[]}","duration_seconds":2.2,"conversation_id":"conv","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`, 0)
 	code, stdout, stderr := runAgy(t, bin, sampleInput)
@@ -208,11 +260,16 @@ func TestRunAntigravitySuccess(t *testing.T) {
 
 	rec, err := os.ReadFile(record)
 	require.NoError(t, err)
-	for _, want := range []string{"--output-format\njson", "--print-timeout\n30s", "--sandbox", "--no-server", "--model\ngemini-3.1-pro-high", "-p", `"serverUrl": "http://gw/mcp"`, "Bearer gw-secret", "AUTH_COPIED=1", "HOME="} {
+	for _, want := range []string{"--output-format\njson", "--print-timeout\n30s", "--sandbox", "--no-server", "--model\ngemini-3.1-pro-high", "-p", `"serverUrl": "http://gw/mcp"`, "Bearer gw-secret", "AUTH_COPIED=1", "HOME=", `"allowNonWorkspaceAccess": false`} {
 		require.Contains(t, string(rec), want)
 	}
+	require.NotContains(t, string(rec), "WS_MCP_EXISTS=1")
 	require.Contains(t, string(rec), "GITHUB_TOKEN=\n")
+	require.Contains(t, string(rec), "CURSOR_API_KEY=\n")
+	require.Contains(t, string(rec), "ANTIGRAVITY_AUTH_DIR=\n")
+	require.Contains(t, string(rec), "GATEWAY_REVIEWER_KEY=\n")
 	require.NotContains(t, string(rec), "must-not-leak")
+	require.NotContains(t, string(rec), "cursor-must-not-leak")
 }
 
 func TestRunAntigravityAPIKeyMode(t *testing.T) {
@@ -256,6 +313,15 @@ func TestRunAntigravityErrorStatusExits1(t *testing.T) {
 	code := RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
 	require.Equal(t, ExitAgentFailed, code)
 	require.Contains(t, stderr.String(), "quota exceeded")
+}
+
+func TestRunAntigravityNonZeroExitWithSuccessEnvelopeStillFails(t *testing.T) {
+	t.Setenv(GeminiAPIKeyEnv, "gem-key")
+	bin, _ := fakeAgy(t, `{"status":"SUCCESS","response":"{\"summary\":\"ok\",\"findings\":[]}"}`, 1)
+	cfg := AntigravityConfig{AgentBin: bin, Timeout: 5 * time.Second}
+	var stdout, stderr bytes.Buffer
+	code := RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
+	require.Equal(t, ExitAgentFailed, code)
 }
 
 func TestRunAntigravityInvalidVerdictExits3(t *testing.T) {

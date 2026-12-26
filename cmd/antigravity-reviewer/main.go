@@ -8,7 +8,7 @@
 //	ANTIGRAVITY_REVIEW_TIMEOUT default 12m (falls back to CURSOR_REVIEW_TIMEOUT)
 //	ANTIGRAVITY_AGENT_BIN    default "agy"
 //	AGENTFLOW_GATEWAY_URL    MCP gateway URL (default in-cluster service; "-" disables)
-//	GATEWAY_REVIEWER_KEY     gateway bearer key (written only to the isolated workdir)
+//	GATEWAY_REVIEWER_KEY     gateway bearer key (written only to isolated HOME/.gemini/config/mcp_config.json)
 //	OTEL_EXPORTER_OTLP_ENDPOINT  optional; empty keeps tracing a no-op
 //
 // Exit codes: 0 ok, 1 agent failure (retryable), 2 bad input/config and
