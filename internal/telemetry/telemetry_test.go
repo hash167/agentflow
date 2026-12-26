@@ -3,6 +3,8 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -259,4 +261,39 @@ func TestInitInvalidEndpointFallsBack(t *testing.T) {
 	span.End()
 	h.ForceFlush(50 * time.Millisecond)
 	h.Shutdown(50 * time.Millisecond)
+}
+
+func TestTruncateUTF8(t *testing.T) {
+	require.Equal(t, "…", Truncate("éabc", 1))
+	require.Equal(t, "a…", Truncate("aé!", 2))
+	require.Equal(t, "aé…", Truncate("aé!", 3))
+	require.Equal(t, "aé!", Truncate("aé!", 4))
+	// Pre-existing invalid UTF-8 bytes must not collapse the whole string.
+	require.Equal(t, "\xffhe…", Truncate("\xffhello", 3))
+	require.Equal(t, "\x80…", Truncate("\x80\x80abc", 1))
+}
+
+func TestNewExporterHTTPWithPathAndTrailingSlash(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, endpoint := range []string{
+		srv.URL,
+		srv.URL + "/v1/traces",
+		srv.URL + "/v1/traces/",
+		strings.TrimPrefix(srv.URL, "http://"),
+	} {
+		exp, err := newExporter(context.Background(), endpoint, "http/protobuf")
+		require.NoError(t, err, endpoint)
+		require.NotNil(t, exp)
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		_, span := tp.Tracer("test").Start(context.Background(), "ping")
+		span.End()
+		require.NoError(t, tp.Shutdown(context.Background()))
+	}
+	require.Equal(t, []string{"/v1/traces", "/v1/traces", "/v1/traces", "/v1/traces"}, paths)
 }

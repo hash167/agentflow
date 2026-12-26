@@ -44,8 +44,9 @@ type headerTransport struct {
 }
 
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req.Header.Set("Authorization", t.authorization)
-	return http.DefaultTransport.RoundTrip(req)
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", t.authorization)
+	return http.DefaultTransport.RoundTrip(clone)
 }
 
 func connect(ctx context.Context, apiKey string) (*mcp.ClientSession, error) {

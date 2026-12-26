@@ -64,10 +64,11 @@ type headerTransport struct {
 }
 
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
 	for name, value := range t.headers {
-		req.Header.Set(name, value)
+		clone.Header.Set(name, value)
 	}
-	return t.base.RoundTrip(req)
+	return t.base.RoundTrip(clone)
 }
 
 func connect(ctx context.Context, cfg config.Upstream) (*mcp.ClientSession, error) {
@@ -156,7 +157,8 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 	var (
 		wg      sync.WaitGroup
 		toolsMu sync.Mutex
-		tools   []Tool
+		tools   = []Tool{}
+		partial bool
 	)
 	for name, session := range sessions {
 		wg.Add(1)
@@ -167,6 +169,9 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 			result, err := session.ListTools(listCtx, nil)
 			if err != nil {
 				log.Printf("[upstream] listTools failed for %s: %v", name, err)
+				toolsMu.Lock()
+				partial = true
+				toolsMu.Unlock()
 				return
 			}
 			toolsMu.Lock()
@@ -190,10 +195,12 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 		return tools[i].Name < tools[j].Name
 	})
 
-	m.mu.Lock()
-	m.toolsCache = tools
-	m.toolsFetched = time.Now()
-	m.mu.Unlock()
+	if !partial {
+		m.mu.Lock()
+		m.toolsCache = tools
+		m.toolsFetched = time.Now()
+		m.mu.Unlock()
+	}
 	return tools
 }
 

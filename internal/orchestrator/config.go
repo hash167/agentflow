@@ -143,6 +143,9 @@ func LoadConfig(path string) (*Config, error) {
 	if len(cfg.Review.ReviewerCommand) == 0 {
 		return nil, fmt.Errorf("review.reviewerCommand must be set")
 	}
+	if cfg.Review.MaxDiffBytes <= 0 {
+		return nil, fmt.Errorf("review.maxDiffBytes must be > 0, got %d", cfg.Review.MaxDiffBytes)
+	}
 	switch cfg.Review.Sink.Type {
 	case "file":
 		if cfg.Review.Sink.Dir == "" {

@@ -52,7 +52,9 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		log.Println("[gateway] shutting down")
-		_ = server.Shutdown(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
 	}()
 
 	log.Printf("[gateway] listening on http://%s/mcp", address)

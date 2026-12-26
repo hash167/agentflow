@@ -40,7 +40,7 @@ data:
           - "(?i).*cookie.*"
           - "(?i).*credential.*"
           - "(?i).*raw[_-]?diff.*"
-          - "(?i).*prompt.*"
+          - "(?i)(^|[._])prompts?$"
           - "(?i).*webhook[_-]?body.*"
           - "(?i).*tool[_-]?args.*"
           - "(?i).*tool[_-]?result.*"
