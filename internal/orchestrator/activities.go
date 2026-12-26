@@ -23,7 +23,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/sdk/activity"
-	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
 	"agent-gateway/internal/reviewer"
@@ -37,7 +36,7 @@ type Activities struct {
 	Poller PollerConfig
 	// Temporal is used by the poller activities to read per-PR workflow
 	// state and to signal-with-start reviews. Optional otherwise.
-	Temporal  client.Client
+	Temporal  TemporalClient
 	TaskQueue string
 
 	ghOnce sync.Mutex
@@ -407,6 +406,8 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 			class = "bad_input"
 		case ReviewerExitInvalidOutput:
 			class = "invalid_output"
+		case ReviewerExitUsageLimit:
+			class = "usage_limit"
 		}
 		if ctx.Err() != nil {
 			class = "killed"
@@ -420,14 +421,23 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	}
 	telemetry.End(sub, err, stderrTail)
 	if err != nil {
-		if errors.As(err, &exitErr) && ctx.Err() == nil {
-			switch exitErr.ExitCode() {
-			case ReviewerExitBadInput, ReviewerExitInvalidOutput:
-				// Permanent: retrying the same diff will not fix the input or
-				// the reviewer's configuration, so fail fast.
+		if ctx.Err() == nil {
+			if reviewerHitUsageLimit(err, stderrTail) {
+				// Usage/quota limits do not recover within Temporal's retry
+				// window; retrying immediately only multiplies Node.js cold starts.
 				return result, temporal.NewNonRetryableApplicationError(
-					fmt.Sprintf("reviewer exited %d: %s", exitErr.ExitCode(), telemetry.SafeStderr(strings.TrimSpace(stderrTail))),
-					"ReviewerPermanentError", err)
+					fmt.Sprintf("reviewer usage limit: %s", telemetry.SafeStderr(strings.TrimSpace(stderrTail))),
+					ReviewerUsageLimitError, err, request.Model)
+			}
+			if errors.As(err, &exitErr) {
+				switch exitErr.ExitCode() {
+				case ReviewerExitBadInput, ReviewerExitInvalidOutput:
+					// Permanent: retrying the same diff will not fix the input or
+					// the reviewer's configuration, so fail fast.
+					return result, temporal.NewNonRetryableApplicationError(
+						fmt.Sprintf("reviewer exited %d: %s", exitErr.ExitCode(), telemetry.SafeStderr(strings.TrimSpace(stderrTail))),
+						"ReviewerPermanentError", err)
+				}
 			}
 		}
 		return result, fmt.Errorf("reviewer command failed: %w (stderr: %s)", err, telemetry.SafeStderr(strings.TrimSpace(stderrTail)))
@@ -591,7 +601,21 @@ func (a *Activities) PostReview(ctx context.Context, result ReviewResult) (err e
 const (
 	ReviewerExitBadInput      = 2
 	ReviewerExitInvalidOutput = 3
+	ReviewerExitUsageLimit    = 4
 )
+
+// ReviewerUsageLimitError is the Temporal application-error type for a
+// reviewer usage, quota, or credit limit. The poller circuit breaker keys
+// off this type in workflow failure history.
+const ReviewerUsageLimitError = "ReviewerUsageLimit"
+
+func reviewerHitUsageLimit(err error, stderrTail string) bool {
+	if telemetry.Classify(err, stderrTail) == telemetry.ClassUsageLimit {
+		return true
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == ReviewerExitUsageLimit
+}
 
 // tailBuffer keeps at most max bytes (the latest) for error messages.
 type tailBuffer struct {

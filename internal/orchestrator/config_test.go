@@ -40,9 +40,9 @@ func TestLoadConfigKeepsWebhookField(t *testing.T) {
 func TestWorkerOptionsDefaultCap(t *testing.T) {
 	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["/app/mock-reviewer"]}}`))
 	require.NoError(t, err)
-	require.Equal(t, 4, cfg.Worker.MaxConcurrentActivities)
+	require.Equal(t, 2, cfg.Worker.MaxConcurrentActivities)
 	opts := WorkerOptions(cfg.Worker)
-	require.Equal(t, 4, opts.MaxConcurrentActivityExecutionSize)
+	require.Equal(t, 2, opts.MaxConcurrentActivityExecutionSize)
 	require.Equal(t, 0, opts.MaxConcurrentWorkflowTaskExecutionSize)
 	require.False(t, cfg.Poller.Enabled)
 	require.Equal(t, "pr-poller", cfg.Poller.ScheduleID)
@@ -70,6 +70,17 @@ func TestPollerConfigValidation(t *testing.T) {
 	require.Equal(t, "15m", cfg.Poller.Interval)
 	require.Equal(t, "hash167", cfg.Poller.Owner)
 	require.False(t, cfg.Poller.IncludeDrafts)
+	require.Equal(t, "1h", cfg.Poller.UsageLimitCooldown)
+}
+
+func TestUsageLimitCooldownValidation(t *testing.T) {
+	_, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]},"poller":{"usageLimitCooldown":"soon"}}`))
+	require.Error(t, err)
+	cfg, err := LoadConfig(writeConfig(t, `{"review":{"reviewerCommand":["x"]},"poller":{"usageLimitCooldown":"30m"}}`))
+	require.NoError(t, err)
+	d, err := cfg.Poller.UsageLimitCooldownDuration()
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Minute, d)
 }
 
 func TestMaxDiffBytesDefaultLeavesOtherCapsAlone(t *testing.T) {
