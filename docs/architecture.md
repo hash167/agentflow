@@ -176,7 +176,7 @@ flowchart LR
 | **Gateway config & env** | `internal/config/config.go`, `config_test.go`, `gateway.config.json` | Schema, `${VAR}` env substitution, port bounds, unique API keys & upstream names |
 | **Policy & namespacing** | `internal/policy/policy.go` | `"*"`, `"<upstream>:*"`, `"<upstream>:<tool>"` matching; `<upstream>__<tool>` join/parse |
 | **Audit logging** | `internal/audit/audit.go` | Thread-safe JSONL writer for `tool_call`, `policy_denied`, `auth_failed` events |
-| **Upstream MCP manager** | `internal/upstream/manager.go`, `manager_test.go` | Concurrent stdio/HTTP client connections, cloning header transport, complete-only 15s tool cache |
+| **Upstream MCP manager** | `internal/upstream/manager.go`, `manager_test.go` | Concurrent stdio/HTTP client connections, cloning header transport, per-upstream 15s tool cache with short failure backoff |
 | **Gateway HTTP / MCP server** | `internal/gateway/gateway.go`, `gateway_test.go` | Constant-time bearer auth, `/mcp`, `/healthz`, `/`, per-principal MCP server & denial middleware |
 | **Orchestrator binary & operator** | `cmd/orchestrator/main.go`, `internal/orchestrator/operator.go`, `operator_test.go` | Worker startup, schedule creation, `GET /healthz` & `GET /reviews`, `trigger-poller` & `retry-skipped` CLI |
 | **Orchestrator config & labels** | `internal/orchestrator/config.go`, `labels.go`, `*_test.go`, `orchestrator.config.json` | Timeout/budget/worker validation, label-to-model rules, env overrides, workflow ID & comment/approval markers |

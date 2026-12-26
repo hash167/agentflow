@@ -249,7 +249,7 @@ func ensureURL(endpoint string) string {
 	if strings.Contains(endpoint, "://") {
 		return endpoint
 	}
-	if strings.Contains(endpoint, "443") {
+	if u, err := url.Parse("http://" + endpoint); err == nil && u.Port() == "443" {
 		return "https://" + endpoint
 	}
 	return "http://" + endpoint

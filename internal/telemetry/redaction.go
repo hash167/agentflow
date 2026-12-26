@@ -83,6 +83,12 @@ func SafeStderr(s string) string {
 }
 
 func blockedAttrKey(key string) bool {
+	if key == AttrPromptHash || key == AttrPromptVersion {
+		return false
+	}
+	if strings.Contains(strings.ToLower(key), "prompt") {
+		return true
+	}
 	return blockedKey.MatchString(key)
 }
 

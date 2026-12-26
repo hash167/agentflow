@@ -91,7 +91,7 @@ All 5 production binaries (`gateway`, `demo-upstream`, `orchestrator`, `mock-rev
   - Workflow ID: `review:<repo>#<pr>:<labelKey>`
   - Comment marker: `<!-- agentflow-review -->` (`default`) or `<!-- agentflow-review:<key> -->`
   - Approval marker: `<!-- agentflow-approval -->` (`default`) or `<!-- agentflow-approval:<key> -->`
-  - Head/model/findings markers: `<!-- agentflow-head: <sha> -->`, `<!-- agentflow-model: <model> -->`, `<!-- agentflow-findings: [...] -->`
+  - Head/model/findings/skipped markers: `<!-- agentflow-head: <sha> -->`, `<!-- agentflow-model: <model> -->`, `<!-- agentflow-findings: [...] -->`, `<!-- agentflow-skipped -->`
 
 ### Diff Budget & Timeouts
 - `review.maxDiffBytes` defaults to `500000` (must be `> 0`; no env var overrides it).
@@ -114,6 +114,6 @@ All 5 production binaries (`gateway`, `demo-upstream`, `orchestrator`, `mock-rev
 
 ## Making Changes Safely
 1. Keep Temporal workflows backward-compatible with in-flight executions; do not change signal/query names (`new-push`, `status`) or workflow ID formats.
-2. When modifying `deploy/k8s/otel-collector-config.yaml`, keep redaction rules aligned with `internal/telemetry/redaction.go` (do not use broad `.*prompt.*`, which strips `agentflow.prompt.template_hash` and `agentflow.prompt.template_version`).
+2. When modifying `deploy/k8s/otel-collector-config.yaml`, keep broad `.*prompt.*` blocking with `ignored_keys` explicitly allowlisting `agentflow.prompt.template_hash` and `agentflow.prompt.template_version`, aligned with `internal/telemetry/redaction.go`.
 3. Always run `go test ./...` and add targeted tests using `go.temporal.io/sdk/testsuite` for orchestrator changes and `httptest.NewServer` for HTTP/GitHub changes.
 4. For manual operations on Kubernetes, use `orchestrator trigger-poller` or `orchestrator trigger-poller retry-skipped owner/repo PR FULL_SHA` (overlap policy is `Skip`).

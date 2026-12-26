@@ -260,3 +260,25 @@ func TestPrepareFollowUpDoesNotTreatQuotedSkipTextAsSkipped(t *testing.T) {
 	require.Equal(t, ReviewKindDelta, got.ReviewKind)
 	require.Equal(t, "delta-diff", got.DeltaDiff)
 }
+
+func TestPrepareFollowUpSkippedMarkerTakesPrecedence(t *testing.T) {
+	skippedComment := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111", Summary: "Review skipped: diff too large", Skipped: "diff too large", LabelKey: "default",
+	})
+	require.Contains(t, skippedComment, SkippedMarker)
+
+	// Even if a skipped comment also contained a findings marker, SkippedMarker wins.
+	f := newFakeCompareGitHub(t)
+	f.comments = []issueComment{botComment(1, skippedComment+"\n<!-- agentflow-findings: [] -->")}
+	a := followUpActivities(t, f)
+	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Empty(t, got.ReviewKind)
+	require.Equal(t, 0, f.compareCalls)
+
+	// Legacy skipped comments without SkippedMarker still fall back to full review.
+	legacy := strings.ReplaceAll(skippedComment, SkippedMarker, "")
+	f.comments = []issueComment{botComment(1, legacy)}
+	got = runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Empty(t, got.ReviewKind)
+	require.Equal(t, 0, f.compareCalls)
+}

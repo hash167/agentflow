@@ -21,6 +21,10 @@ import (
 // re-reviews update it in place instead of posting duplicates.
 const ReviewMarker = "<!-- agentflow-review -->"
 
+// SkippedMarker explicitly marks a comment posted for a skipped review so
+// follow-up runs never infer completion from free text or missing markers.
+const SkippedMarker = "<!-- agentflow-skipped -->"
+
 var headMarkerRe = regexp.MustCompile(`<!-- agentflow-head: ([0-9a-fA-F]{7,40}) -->`)
 
 var findingsMarkerRe = regexp.MustCompile(`(?s)<!-- agentflow-findings: (.*?) -->`)
@@ -578,7 +582,9 @@ func formatComment(result ReviewResult) string {
 	if len(result.Findings) == 0 && result.Skipped == "" {
 		b.WriteString("\nNo findings.")
 	}
-	if result.Skipped == "" {
+	if result.Skipped != "" {
+		b.WriteString("\n" + SkippedMarker)
+	} else {
 		findings := result.Findings
 		if findings == nil {
 			findings = []ReviewFinding{}

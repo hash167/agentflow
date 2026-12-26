@@ -297,3 +297,29 @@ func TestNewExporterHTTPWithPathAndTrailingSlash(t *testing.T) {
 	}
 	require.Equal(t, []string{"/v1/traces", "/v1/traces", "/v1/traces", "/v1/traces"}, paths)
 }
+
+func TestEnsureURLPort443Only(t *testing.T) {
+	require.Equal(t, "https://api.honeycomb.io:443", ensureURL("api.honeycomb.io:443"))
+	require.Equal(t, "https://api.honeycomb.io:443/v1/traces", ensureURL("api.honeycomb.io:443/v1/traces"))
+	require.Equal(t, "http://collector:8443", ensureURL("collector:8443"))
+	require.Equal(t, "http://collector:1443", ensureURL("collector:1443"))
+	require.Equal(t, "http://otel-443.internal:4318", ensureURL("otel-443.internal:4318"))
+	require.Equal(t, "https://collector:8443/v1/traces", ensureURL("https://collector:8443/v1/traces"))
+	require.Equal(t, "http://collector:443/v1/traces", ensureURL("http://collector:443/v1/traces"))
+}
+
+func TestSanitizeBlocksPromptSubkeysExceptTemplateMetadata(t *testing.T) {
+	got := Sanitize([]attribute.KeyValue{
+		attribute.String(AttrPromptHash, "abc123"),
+		attribute.String(AttrPromptVersion, "v1"),
+		attribute.String("gen_ai.prompt.0.content", "secret prompt"),
+		attribute.String("prompt_text", "secret prompt"),
+		attribute.String("system_prompt.content", "secret prompt"),
+		attribute.String("user_prompt_body", "secret prompt"),
+	})
+	keys := make([]string, 0, len(got))
+	for _, a := range got {
+		keys = append(keys, string(a.Key))
+	}
+	require.Equal(t, []string{AttrPromptHash, AttrPromptVersion}, keys)
+}
