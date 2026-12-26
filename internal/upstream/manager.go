@@ -38,14 +38,17 @@ type Status struct {
 }
 
 type state struct {
-	config       config.Upstream
-	session      *mcp.ClientSession
-	err          string
-	tools        []Tool
-	toolsFetched time.Time
-	toolsFailed  bool
-	toolsGen     uint64
-	listTools    func(ctx context.Context) ([]Tool, error)
+	config         config.Upstream
+	session        *mcp.ClientSession
+	err            string
+	tools          []Tool
+	toolsFetched   time.Time
+	toolsFailed    bool
+	fetchSeq       uint64
+	successGen     uint64
+	lastSuccessSeq uint64
+	lastFailSeq    uint64
+	listTools      func(ctx context.Context) ([]Tool, error)
 }
 
 type Manager struct {
@@ -147,10 +150,11 @@ func (m *Manager) Status() []Status {
 // upstreams' caches nor stalls every request for the full list timeout.
 func (m *Manager) Tools(ctx context.Context) []Tool {
 	type fetchTarget struct {
-		name  string
-		state *state
-		gen   uint64
-		fetch func(ctx context.Context) ([]Tool, error)
+		name            string
+		state           *state
+		seq             uint64
+		startSuccessGen uint64
+		fetch           func(ctx context.Context) ([]Tool, error)
 	}
 
 	now := time.Now()
@@ -194,7 +198,14 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 				return listed, nil
 			}
 		}
-		toFetch = append(toFetch, fetchTarget{name: name, state: s, gen: s.toolsGen, fetch: fetchFn})
+		s.fetchSeq++
+		toFetch = append(toFetch, fetchTarget{
+			name:            name,
+			state:           s,
+			seq:             s.fetchSeq,
+			startSuccessGen: s.successGen,
+			fetch:           fetchFn,
+		})
 	}
 	m.mu.Unlock()
 
@@ -215,10 +226,10 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 					log.Printf("[upstream] listTools failed for %s: %v", target.name, err)
 					var fallback []Tool
 					m.mu.Lock()
-					// Do not poison the cache on caller cancellation or when a
-					// newer fetch already updated this upstream's state.
-					if ctx.Err() == nil && target.state.toolsGen == target.gen {
-						target.state.toolsGen++
+					// Ignore caller cancellation, any failure after a concurrent
+					// success, or an older failure superseded by a newer one.
+					if ctx.Err() == nil && target.state.successGen == target.startSuccessGen && target.seq > target.state.lastFailSeq {
+						target.state.lastFailSeq = target.seq
 						target.state.toolsFetched = fetchedAt
 						target.state.toolsFailed = true
 					}
@@ -236,8 +247,10 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 				}
 				m.mu.Lock()
 				resultTools := listed
-				if target.state.toolsGen == target.gen {
-					target.state.toolsGen++
+				// Apply any successful fetch unless a newer fetch already stored a success.
+				if target.seq > target.state.lastSuccessSeq {
+					target.state.lastSuccessSeq = target.seq
+					target.state.successGen++
 					target.state.tools = listed
 					target.state.toolsFetched = fetchedAt
 					target.state.toolsFailed = false

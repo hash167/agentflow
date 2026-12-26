@@ -194,3 +194,49 @@ func TestToolsServesLastKnownGoodDuringTransientFailureBackoff(t *testing.T) {
 	require.Equal(t, "steady", tools[0].Name)
 	require.Equal(t, int32(2), calls.Load(), "should stay in backoff without re-hitting upstream")
 }
+
+func TestToolsConcurrentSuccessClearsPriorFailure(t *testing.T) {
+	m := NewManager([]config.Upstream{{Name: "svc"}})
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var calls atomic.Int32
+
+	m.upstreams["svc"].listTools = func(context.Context) ([]Tool, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(slowStarted)
+			<-releaseSlow
+			return []Tool{{Upstream: "svc", Name: "live"}}, nil
+		}
+		return nil, errors.New("concurrent fast failure")
+	}
+
+	slowDone := make(chan []Tool, 1)
+	go func() {
+		slowDone <- m.Tools(context.Background())
+	}()
+	<-slowStarted
+
+	// Concurrent second call fails first and sets error backoff.
+	require.Empty(t, m.Tools(context.Background()))
+	m.mu.Lock()
+	require.True(t, m.upstreams["svc"].toolsFailed)
+	m.mu.Unlock()
+
+	// First call now succeeds and must clear error backoff and populate the cache.
+	close(releaseSlow)
+	got := <-slowDone
+	require.Len(t, got, 1)
+	require.Equal(t, "live", got[0].Name)
+
+	m.mu.Lock()
+	failed := m.upstreams["svc"].toolsFailed
+	m.mu.Unlock()
+	require.False(t, failed, "live success must clear error backoff set by concurrent failure")
+
+	// Next caller immediately gets cached tools without re-fetching.
+	next := m.Tools(context.Background())
+	require.Len(t, next, 1)
+	require.Equal(t, "live", next[0].Name)
+	require.Equal(t, int32(2), calls.Load())
+}
