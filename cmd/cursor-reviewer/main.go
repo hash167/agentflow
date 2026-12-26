@@ -11,8 +11,8 @@
 //	CURSOR_REVIEW_MODE      optional --mode (ask|plan)
 //	OTEL_EXPORTER_OTLP_ENDPOINT  optional; empty keeps tracing a no-op
 //
-// Exit codes: 0 ok, 1 agent failure (retryable), 2 bad input/config and
-// 3 invalid verdict JSON (both permanent).
+// Exit codes: 0 ok, 1 agent failure (retryable), 2 bad input/config,
+// 3 invalid verdict JSON, and 4 usage/quota/credit limit (all permanent).
 package main
 
 import (
