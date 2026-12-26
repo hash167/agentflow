@@ -286,9 +286,11 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 	telemetry.RecordAttemptStarted(ctx, "RunReviewAgent", c, attemptExtra...)
 
 	timeout, _, _ := a.Review.Timeouts()
+	reviewerCmd := a.Review.ReviewerCommandFor(request.LabelKey)
+	provider := reviewerProviderFor(reviewerCmd)
 	ctx, invoke := startSpanLinked(ctx, telemetry.SpanInvokeAgent, request.TraceLink, c,
 		attribute.String(telemetry.AttrGenAIOp, "invoke_agent"),
-		attribute.String(telemetry.AttrGenAIProvider, telemetry.ProviderCursor),
+		attribute.String(telemetry.AttrGenAIProvider, provider),
 		attribute.String(telemetry.AttrPromptHash, reviewer.PromptTemplateHash()),
 		attribute.String(telemetry.AttrPromptVersion, reviewer.PromptTemplateVersion),
 		attribute.String(telemetry.AttrReviewerVersion, telemetry.ServiceVersion),
@@ -367,20 +369,35 @@ func (a *Activities) RunReviewAgent(ctx context.Context, request ReviewRequest) 
 		return result, err
 	}
 
+	if len(reviewerCmd) == 0 {
+		return result, temporal.NewNonRetryableApplicationError("reviewer command is empty", "ReviewerPermanentError", nil)
+	}
 	ctx, sub := startSpan(ctx, telemetry.SpanReviewerSubproc, c)
-	cmd := exec.CommandContext(ctx, a.Review.ReviewerCommand[0], a.Review.ReviewerCommand[1:]...)
+	cmd := exec.CommandContext(ctx, reviewerCmd[0], reviewerCmd[1:]...)
 	cmd.Stdin = bytes.NewReader(input)
 	var extraEnv []string
-	if a.Review.ReviewerTimeout != "" {
-		// Config wins over the pod env so one file controls both timeouts.
-		extraEnv = append(extraEnv, "CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
+	var baseEnv []string
+	if provider == telemetry.ProviderAntigravity {
+		if a.Review.ReviewerTimeout != "" {
+			extraEnv = append(extraEnv, "ANTIGRAVITY_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
+		}
+		if request.Model != "" {
+			extraEnv = append(extraEnv, "ANTIGRAVITY_REVIEW_MODEL="+request.Model)
+		}
+		baseEnv = reviewer.IsolatedAntigravityEnv(extraEnv...)
+	} else {
+		if a.Review.ReviewerTimeout != "" {
+			// Config wins over the pod env so one file controls both timeouts.
+			extraEnv = append(extraEnv, "CURSOR_REVIEW_TIMEOUT="+a.Review.ReviewerTimeout)
+		}
+		if request.Model != "" {
+			// Per-workflow model (also in the stdin payload).
+			extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
+		}
+		baseEnv = reviewer.IsolatedEnv(extraEnv...)
 	}
-	if request.Model != "" {
-		// Per-workflow model (also in the stdin payload).
-		extraEnv = append(extraEnv, "CURSOR_REVIEW_MODEL="+request.Model)
-	}
-	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...).
-	cmd.Env = telemetry.ChildEnv(reviewer.IsolatedEnv(extraEnv...), ctx, "cursor-reviewer")
+	// Never inherit orchestrator secrets (GITHUB_TOKEN, WEBHOOK_TOKEN, ...) or another backend's API keys.
+	cmd.Env = telemetry.ChildEnv(baseEnv, ctx, filepath.Base(reviewerCmd[0]))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// SIGTERM first so cursor-reviewer can tear down the CLI process group;
 	// WaitDelay then escalates to SIGKILL of the reviewer itself.
@@ -592,6 +609,13 @@ const (
 	ReviewerExitBadInput      = 2
 	ReviewerExitInvalidOutput = 3
 )
+
+func reviewerProviderFor(cmd []string) string {
+	if len(cmd) > 0 && strings.Contains(strings.ToLower(filepath.Base(cmd[0])), "antigravity") {
+		return telemetry.ProviderAntigravity
+	}
+	return telemetry.ProviderCursor
+}
 
 // tailBuffer keeps at most max bytes (the latest) for error messages.
 type tailBuffer struct {
