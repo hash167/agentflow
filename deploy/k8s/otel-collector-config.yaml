@@ -31,6 +31,9 @@ data:
         spike_limit_mib: 64
       redaction:
         allow_all_keys: true
+        ignored_keys:
+          - agentflow.prompt.template_hash
+          - agentflow.prompt.template_version
         blocked_key_patterns:
           - "(?i).*authorization.*"
           - "(?i).*token.*"

@@ -118,3 +118,66 @@ func TestRunReviewAgentUsesConfiguredStartToClose(t *testing.T) {
 	require.Equal(t, 17*time.Minute, got["RunReviewAgent"].Round(time.Second))
 	require.Equal(t, 10*time.Minute, got["PostReview"].Round(time.Second))
 }
+
+func TestCodeReviewWorkflowClearsOmitEmptyFieldsBetweenCycles(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	activities := &Activities{}
+	env.RegisterActivity(activities)
+
+	first := ReviewRequest{Repo: "alice/widgets", PRNumber: 11, HeadSHA: "aaa", Diff: "+x", ApproveOnClean: true}
+	second := ReviewRequest{Repo: "alice/widgets", PRNumber: 11, HeadSHA: "bbb", Diff: "+y"}
+
+	skippedResult := ReviewResult{
+		Repo: "alice/widgets", PRNumber: 11, HeadSHA: "aaa",
+		Summary: "Review skipped: diff too large", Skipped: "diff too large",
+		ApproveOnClean: true,
+	}
+	cleanResult := ReviewResult{
+		Repo: "alice/widgets", PRNumber: 11, HeadSHA: "bbb",
+		Summary: "clean", Findings: []ReviewFinding{},
+	}
+
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, first).Return(first, nil).Once()
+	env.OnActivity(activities.RunReviewAgent, mock.Anything, first).Return(skippedResult, nil).Once()
+	env.OnActivity(activities.PostReview, mock.Anything, skippedResult).Run(func(mock.Arguments) {
+		env.SignalWorkflow(SignalNewPush, second)
+	}).Return(nil).Once()
+
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, second).Return(second, nil).Once()
+	env.OnActivity(activities.RunReviewAgent, mock.Anything, second).Return(cleanResult, nil).Once()
+	env.OnActivity(activities.PostReview, mock.Anything, cleanResult).Return(nil).Once()
+
+	env.ExecuteWorkflow(CodeReviewWorkflow, first)
+	require.NoError(t, env.GetWorkflowError())
+
+	var got ReviewResult
+	require.NoError(t, env.GetWorkflowResult(&got))
+	require.Empty(t, got.Skipped, "cycle 2 must not inherit Skipped from cycle 1")
+	require.False(t, got.ApproveOnClean, "cycle 2 must not inherit ApproveOnClean from cycle 1")
+	require.Equal(t, "bbb", got.HeadSHA)
+	env.AssertExpectations(t)
+}
+
+func TestCodeReviewWorkflowClearsDeltaFieldsOnPrepareFallback(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	activities := &Activities{}
+	env.RegisterActivity(activities)
+
+	initial := ReviewRequest{
+		Repo: "alice/widgets", PRNumber: 12, HeadSHA: "bbb", Diff: "+full",
+		ReviewKind: ReviewKindDelta, PreviousHeadSHA: "aaa", DeltaDiff: "+delta",
+		PreviousFindings: []ReviewFinding{{File: "a.go", Severity: "error", Message: "old"}},
+	}
+	cleared := ReviewRequest{Repo: "alice/widgets", PRNumber: 12, HeadSHA: "bbb", Diff: "+full"}
+	want := ReviewResult{Repo: "alice/widgets", PRNumber: 12, HeadSHA: "bbb", Summary: "ok", Findings: []ReviewFinding{}}
+
+	env.OnActivity(activities.PrepareFollowUp, mock.Anything, initial).Return(cleared, nil).Once()
+	env.OnActivity(activities.RunReviewAgent, mock.Anything, cleared).Return(want, nil).Once()
+	env.OnActivity(activities.PostReview, mock.Anything, want).Return(nil).Once()
+
+	env.ExecuteWorkflow(CodeReviewWorkflow, initial)
+	require.NoError(t, env.GetWorkflowError())
+	env.AssertExpectations(t)
+}

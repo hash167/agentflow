@@ -72,11 +72,11 @@ func CodeReviewWorkflow(ctx workflow.Context, initial ReviewRequest) (ReviewResu
 
 	var activities *Activities
 	request := initial
-	var result ReviewResult
 	logger := workflow.GetLogger(ctx)
 	cycle := 0
 
 	for {
+		var result ReviewResult
 		request = drainLatest(request)
 		cycle++
 		logger.Info("review cycle start",
@@ -94,10 +94,12 @@ func CodeReviewWorkflow(ctx workflow.Context, initial ReviewRequest) (ReviewResu
 				return ReviewResult{}, err
 			}
 		}
+		var prepared ReviewRequest
 		if err := workflow.ExecuteActivity(activityCtx, activities.PrepareFollowUp, request).
-			Get(ctx, &request); err != nil {
+			Get(ctx, &prepared); err != nil {
 			return ReviewResult{}, err
 		}
+		request = prepared
 
 		status.Phase = "reviewing"
 		if err := workflow.ExecuteActivity(reviewCtx, activities.RunReviewAgent, request).

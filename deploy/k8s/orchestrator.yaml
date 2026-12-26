@@ -35,7 +35,7 @@
 #   3. Set the image below, then: kubectl apply -f deploy/k8s/orchestrator.yaml
 #   4. review.maxDiffBytes is read only at process start. After changing it,
 #      replace ConfigMap orchestrator-config and restart this Deployment.
-#      Leave worker.maxConcurrentActivities and the 12m/15m timeouts alone.
+#      Leave worker.maxConcurrentActivities (default 2) and the 12m/15m timeouts alone.
 #      No env var overrides the byte budget.
 #   A manual poll is `orchestrator trigger-poller` inside this container
 #   (overlap Skip). `trigger-poller retry-skipped owner/repo pr full-sha`
@@ -87,12 +87,22 @@ spec:
               value: 12m
             # Optional Antigravity auth. Consumer accounts mount a copy of
             # ~/.gemini (see README). GEMINI_API_KEY can instead live in
-            # orchestrator-tokens. Existing deploys keep working if the
-            # Secret is absent because the volume is optional.
+            # orchestrator-tokens (also exposed via envFrom below). Existing
+            # deploys keep working if the Secret or key is absent.
             - name: ANTIGRAVITY_AUTH_DIR
               value: /var/run/antigravity-auth
             - name: ANTIGRAVITY_AGENT_BIN
               value: /usr/local/bin/agy
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: orchestrator-tokens
+                  key: GEMINI_API_KEY
+                  optional: true
+            # Bound the bundled Node.js cursor-agent V8 heap so concurrent
+            # reviews stay well under the 3Gi pod limit.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=512
             # Tracing is a no-op until OTEL_EXPORTER_OTLP_ENDPOINT is set.
             # After applying deploy/k8s/otel-collector.yaml:
             # - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -135,7 +145,7 @@ spec:
               cpu: 100m
               memory: 256Mi
             limits:
-              # Up to worker.maxConcurrentActivities (4) Cursor CLI processes.
+              # Up to worker.maxConcurrentActivities (2) Cursor CLI processes.
               memory: 3Gi
       volumes:
         - name: config

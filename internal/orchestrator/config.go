@@ -35,6 +35,10 @@ type ReviewConfig struct {
 	// "findings"}) on stdout. Swap the bundled mock for the headless Cursor
 	// CLI (or any agent) in production.
 	ReviewerCommand []string `json:"reviewerCommand"`
+	// ReviewerBackend selects the backend environment/telemetry/cooldown profile
+	// ("cursor" or "antigravity"). Empty defaults to "cursor". Individual label
+	// rules may override this.
+	ReviewerBackend string `json:"reviewerBackend,omitempty"`
 	// MaxDiffBytes caps the unified diff in bytes. An explicit JSON value
 	// replaces DefaultMaxDiffBytes. No environment variable overrides it.
 	MaxDiffBytes int        `json:"maxDiffBytes"`
@@ -50,7 +54,7 @@ type ReviewConfig struct {
 	// Labels gate reviews: only PRs with one of these labels are reviewed,
 	// once per (head SHA, model) per label. Default: agentic-review-default
 	// (default model) and agentic-review-claude (DefaultClaudeModel).
-	// A label may set reviewerCommand to override ReviewerCommand.
+	// A label may set reviewerCommand and reviewerBackend to override the defaults.
 	Labels []LabelRule `json:"labels,omitempty"`
 	// DefaultModel is the model for rules without one; empty falls back to
 	// $CURSOR_REVIEW_MODEL, then grok-4.7.
@@ -99,7 +103,7 @@ func (r ReviewConfig) Timeouts() (reviewer, activity time.Duration, err error) {
 // RunReviewAgent StartToClose clock only starts once a slot picks them up).
 type WorkerConfig struct {
 	// MaxConcurrentActivities bounds concurrently executing activities
-	// (FetchDiff, RunReviewAgent, PostReview, poller activities). Default 4.
+	// (FetchDiff, RunReviewAgent, PostReview, poller activities). Default 2.
 	MaxConcurrentActivities int `json:"maxConcurrentActivities"`
 	// MaxConcurrentWorkflowTasks bounds concurrent workflow tasks; 0 keeps the
 	// SDK default. Workflow tasks are cheap, so this rarely needs changing.
@@ -136,13 +140,19 @@ func LoadConfig(path string) (*Config, error) {
 		Webhook:  WebhookConfig{Host: "127.0.0.1", Port: 4819},
 		Review:   ReviewConfig{MaxDiffBytes: DefaultMaxDiffBytes, Sink: SinkConfig{Type: "file", Dir: "./reviews"}},
 		Worker:   WorkerConfig{MaxConcurrentActivities: DefaultMaxConcurrentActivities},
-		Poller:   PollerConfig{ScheduleID: "pr-poller", Interval: "15m", Owner: "hash167", IncludeDrafts: true},
+		Poller:   PollerConfig{ScheduleID: "pr-poller", Interval: "15m", Owner: "hash167", IncludeDrafts: true, UsageLimitCooldown: "1h"},
 	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
 	}
 	if len(cfg.Review.ReviewerCommand) == 0 {
 		return nil, fmt.Errorf("review.reviewerCommand must be set")
+	}
+	if cfg.Review.ReviewerBackend, err = normalizeReviewerBackend(cfg.Review.ReviewerBackend); err != nil {
+		return nil, fmt.Errorf("review.reviewerBackend: %w", err)
+	}
+	if cfg.Review.MaxDiffBytes <= 0 {
+		return nil, fmt.Errorf("review.maxDiffBytes must be > 0, got %d", cfg.Review.MaxDiffBytes)
 	}
 	switch cfg.Review.Sink.Type {
 	case "file":
@@ -174,6 +184,12 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.Worker.MaxConcurrentActivities == 0 {
 		cfg.Worker.MaxConcurrentActivities = DefaultMaxConcurrentActivities
 	}
+	if cfg.Poller.UsageLimitCooldown == "" {
+		cfg.Poller.UsageLimitCooldown = "1h"
+	}
+	if _, err := cfg.Poller.UsageLimitCooldownDuration(); err != nil {
+		return nil, err
+	}
 	if cfg.Poller.Enabled {
 		if _, err := cfg.Poller.IntervalDuration(); err != nil {
 			return nil, err
@@ -185,7 +201,7 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-const DefaultMaxConcurrentActivities = 4
+const DefaultMaxConcurrentActivities = 2
 
 // WorkerOptions turns the worker config into Temporal worker options.
 func WorkerOptions(cfg WorkerConfig) worker.Options {

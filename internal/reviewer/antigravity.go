@@ -258,15 +258,29 @@ func installAuthDir(src, dest string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%s %s is not a directory", AntigravityAuthDirEnv, src)
 	}
-	archive := filepath.Join(src, agyAuthArchiveName)
-	if st, err := os.Stat(archive); err == nil && st.Mode().IsRegular() {
-		return extractGeminiArchive(archive, dest)
+	srcReal, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", AntigravityAuthDirEnv, src, err)
 	}
-	return copyAuthTree(src, dest)
+	archive := filepath.Join(src, agyAuthArchiveName)
+	if _, err := os.Lstat(archive); err == nil {
+		resolvedArchive, err := filepath.EvalSymlinks(archive)
+		if err != nil {
+			return fmt.Errorf("resolving %s: %w", archive, err)
+		}
+		if !isWithin(srcReal, resolvedArchive) {
+			return fmt.Errorf("refusing to follow symlink %s outside %s", archive, src)
+		}
+		if st, err := os.Stat(resolvedArchive); err == nil && st.Mode().IsRegular() {
+			return extractGeminiArchive(resolvedArchive, dest)
+		}
+	}
+	return copyAuthTree(src, srcReal, dest)
 }
 
-func copyAuthTree(src, dest string) error {
+func copyAuthTree(src, srcReal, dest string) error {
 	src = filepath.Clean(src)
+	srcReal = filepath.Clean(srcReal)
 	dest = filepath.Clean(dest)
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -289,12 +303,21 @@ func copyAuthTree(src, dest string) error {
 		if !isWithin(dest, target) {
 			return fmt.Errorf("refusing to copy %s outside %s", path, dest)
 		}
+		readPath := path
 		if info.Mode()&os.ModeSymlink != 0 {
-			followed, statErr := os.Stat(path)
+			resolved, evalErr := filepath.EvalSymlinks(path)
+			if evalErr != nil {
+				return evalErr
+			}
+			if !isWithin(srcReal, resolved) {
+				return fmt.Errorf("refusing to follow symlink %s outside %s", path, src)
+			}
+			followed, statErr := os.Stat(resolved)
 			if statErr != nil {
 				return statErr
 			}
 			info = followed
+			readPath = resolved
 		}
 		if info.IsDir() {
 			return os.MkdirAll(target, 0o700)
@@ -305,7 +328,7 @@ func copyAuthTree(src, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(readPath)
 		if err != nil {
 			return err
 		}
@@ -430,11 +453,12 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 		attribute.Int(telemetry.AttrReviewerTimeoutS, int(cfg.Timeout.Seconds())),
 		attribute.Bool(telemetry.AttrReviewerGateway, cfg.GatewayURL != ""),
 	)
+	var diagTail string
 	finish := func(code int, err error) int {
 		if err != nil {
-			class := telemetry.Classify(err, "")
-			telemetry.SetOutcome(cliSpan, telemetry.OutcomeFor(err, "", "", 0, false), class, "")
-			telemetry.End(cliSpan, err, "")
+			class := telemetry.Classify(err, diagTail)
+			telemetry.SetOutcome(cliSpan, telemetry.OutcomeFor(err, diagTail, "", 0, false), class, "")
+			telemetry.End(cliSpan, err, diagTail)
 		} else {
 			cliSpan.End()
 		}
@@ -573,8 +597,9 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 	var out bytes.Buffer
+	var errBuf bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = stderr
+	cmd.Stderr = io.MultiWriter(stderr, &tailBuffer{buf: &errBuf, max: maxStderrTailBytes})
 
 	started := time.Now()
 	modelLog := cfg.Model
@@ -588,10 +613,12 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 		sub.SetAttributes(attribute.Int(telemetry.AttrProcessPID, cmd.Process.Pid))
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+	stderrTail := errBuf.String()
+	diagTail = stderrTail
 	if runCtx.Err() == context.DeadlineExceeded {
 		logf("agy timed out after %s", cfg.Timeout)
 		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "killed"))
-		telemetry.End(sub, runCtx.Err(), "")
+		telemetry.End(sub, runCtx.Err(), stderrTail)
 		return finish(ExitAgentFailed, runCtx.Err())
 	}
 
@@ -612,12 +639,27 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 		if errors.As(runErr, &exitErr) {
 			sub.SetAttributes(attribute.Int(telemetry.AttrProcessExit, exitErr.ExitCode()))
 		}
+		outTail := tailString(out.String(), maxStderrTailBytes)
+		combined := stderrTail
+		if outTail != "" {
+			combined = stderrTail + "\n" + outTail
+		}
 		if parseErr != nil {
 			logf("agy failed after %s: %v", elapsed, runErr)
-			class := telemetry.Classify(runErr, "")
-			sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "agent_failed"), attribute.String(telemetry.AttrErrorClass, class))
-			telemetry.End(sub, runErr, "")
-			return finish(ExitAgentFailed, runErr)
+			class := telemetry.Classify(runErr, combined)
+			exitClass := "agent_failed"
+			code := ExitAgentFailed
+			if class == telemetry.ClassUsageLimit {
+				exitClass = "usage_limit"
+				code = ExitUsageLimit
+				diagTail = combined
+				if telemetry.Classify(runErr, stderrTail) != telemetry.ClassUsageLimit && outTail != "" {
+					logf("usage limit: %s", telemetry.Truncate(telemetry.Redact(strings.TrimSpace(outTail)), 300))
+				}
+			}
+			sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, exitClass), attribute.String(telemetry.AttrErrorClass, class))
+			telemetry.End(sub, runErr, diagTail)
+			return finish(code, runErr)
 		}
 		// agy exited non-zero but still printed a JSON envelope (typically status: ERROR).
 		subErr := runErr
@@ -628,11 +670,18 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 			}
 			subErr = fmt.Errorf("agy status %s: %s", env.Status, telemetry.Truncate(telemetry.Redact(msg), 300))
 		}
-		class := telemetry.Classify(subErr, "")
-		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, "agent_failed"), attribute.String(telemetry.AttrErrorClass, class))
-		telemetry.End(sub, subErr, "")
+		class := telemetry.Classify(subErr, combined)
+		exitClass := "agent_failed"
+		code := ExitAgentFailed
+		if class == telemetry.ClassUsageLimit {
+			exitClass = "usage_limit"
+			code = ExitUsageLimit
+			diagTail = combined
+		}
+		sub.SetAttributes(attribute.String(telemetry.AttrReviewerExitClass, exitClass), attribute.String(telemetry.AttrErrorClass, class))
+		telemetry.End(sub, subErr, diagTail)
 		logf("%v", subErr)
-		return finish(ExitAgentFailed, subErr)
+		return finish(code, subErr)
 	}
 	if parseErr != nil {
 		logf("%v", telemetry.Redact(parseErr.Error()))
@@ -650,9 +699,13 @@ func RunAntigravity(ctx context.Context, cfg AntigravityConfig, stdin io.Reader,
 			msg = strings.TrimSpace(env.Response)
 		}
 		err := fmt.Errorf("agy status %s: %s", env.Status, telemetry.Truncate(telemetry.Redact(msg), 300))
-		parse.SetAttributes(attribute.String(telemetry.AttrErrorClass, telemetry.Classify(err, "")))
+		class := telemetry.Classify(err, stderrTail)
+		parse.SetAttributes(attribute.String(telemetry.AttrErrorClass, class))
 		telemetry.End(parse, err, "")
 		logf("%v", err)
+		if class == telemetry.ClassUsageLimit {
+			return finish(ExitUsageLimit, err)
+		}
 		return finish(ExitAgentFailed, err)
 	}
 	verdict, err := ExtractVerdict(env.Response)

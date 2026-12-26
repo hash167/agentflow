@@ -305,14 +305,93 @@ func TestRunAntigravityMissingAuthExits2(t *testing.T) {
 	require.Contains(t, stderr.String(), "missing or empty")
 }
 
+func TestPrepareAntigravityHomeAllowsInTreeK8sSymlinks(t *testing.T) {
+	src := t.TempDir()
+	dataDir := filepath.Join(src, "..2026_12_26_12_00_00")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "oauth_creds.json"), []byte(`{"token":"k8s"}`), 0o600))
+	require.NoError(t, os.Symlink("..2026_12_26_12_00_00", filepath.Join(src, "..data")))
+	require.NoError(t, os.Symlink(filepath.Join("..data", "oauth_creds.json"), filepath.Join(src, "oauth_creds.json")))
+
+	home := t.TempDir()
+	_, err := PrepareAntigravityHome(home, src, false, false)
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(home, ".gemini", "oauth_creds.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"token":"k8s"}`, string(got))
+
+	// Also allow an in-tree K8s symlink for gemini.tgz.
+	srcArc := t.TempDir()
+	arcData := filepath.Join(srcArc, "..2026_12_26_12_00_01")
+	require.NoError(t, os.MkdirAll(arcData, 0o700))
+	require.NoError(t, writeGeminiArchive(filepath.Join(arcData, agyAuthArchiveName), map[string]string{
+		".gemini/oauth_creds.json": `{"token":"k8s-tar"}`,
+	}))
+	require.NoError(t, os.Symlink("..2026_12_26_12_00_01", filepath.Join(srcArc, "..data")))
+	require.NoError(t, os.Symlink(filepath.Join("..data", agyAuthArchiveName), filepath.Join(srcArc, agyAuthArchiveName)))
+
+	homeArc := t.TempDir()
+	_, err = PrepareAntigravityHome(homeArc, srcArc, false, false)
+	require.NoError(t, err)
+	gotArc, err := os.ReadFile(filepath.Join(homeArc, ".gemini", "oauth_creds.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"token":"k8s-tar"}`, string(gotArc))
+}
+
+func TestPrepareAntigravityHomeRejectsEscapingSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "unrelated-secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte("top-secret"), 0o600))
+
+	src := t.TempDir()
+	require.NoError(t, os.Symlink(secretFile, filepath.Join(src, "leak.json")))
+	_, err := PrepareAntigravityHome(t.TempDir(), src, false, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "outside")
+
+	// Also reject an escaping symlink named gemini.tgz.
+	outsideArc := filepath.Join(outside, agyAuthArchiveName)
+	require.NoError(t, writeGeminiArchive(outsideArc, map[string]string{".gemini/oauth_creds.json": `{"token":"evil"}`}))
+	srcArc := t.TempDir()
+	require.NoError(t, os.Symlink(outsideArc, filepath.Join(srcArc, agyAuthArchiveName)))
+	_, err = PrepareAntigravityHome(t.TempDir(), srcArc, false, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "outside")
+}
+
 func TestRunAntigravityErrorStatusExits1(t *testing.T) {
 	t.Setenv(GeminiAPIKeyEnv, "gem-key")
-	bin, _ := fakeAgy(t, `{"status":"ERROR","response":"","error":"quota exceeded"}`, 1)
+	bin, _ := fakeAgy(t, `{"status":"ERROR","response":"","error":"upstream connection reset"}`, 1)
 	cfg := AntigravityConfig{AgentBin: bin, Timeout: 5 * time.Second}
 	var stdout, stderr bytes.Buffer
 	code := RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
 	require.Equal(t, ExitAgentFailed, code)
+	require.Contains(t, stderr.String(), "upstream connection reset")
+}
+
+func TestRunAntigravityUsageLimitExits4(t *testing.T) {
+	t.Setenv(GeminiAPIKeyEnv, "gem-key")
+	// Non-zero exit with usage-limit JSON envelope.
+	bin, _ := fakeAgy(t, `{"status":"ERROR","response":"","error":"quota exceeded"}`, 1)
+	cfg := AntigravityConfig{AgentBin: bin, Timeout: 5 * time.Second}
+	var stdout, stderr bytes.Buffer
+	code := RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
+	require.Equal(t, ExitUsageLimit, code)
 	require.Contains(t, stderr.String(), "quota exceeded")
+
+	// Zero exit with usage-limit JSON envelope.
+	binZero, _ := fakeAgy(t, `{"status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED: credit limit"}`, 0)
+	cfg.AgentBin = binZero
+	stderr.Reset()
+	code = RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
+	require.Equal(t, ExitUsageLimit, code)
+
+	// Non-zero exit with non-JSON stdout usage limit message.
+	binPlain, _ := fakeAgy(t, "Error: RESOURCE_EXHAUSTED", 1)
+	cfg.AgentBin = binPlain
+	stderr.Reset()
+	code = RunAntigravity(context.Background(), cfg, strings.NewReader(sampleInput), &stdout, &stderr)
+	require.Equal(t, ExitUsageLimit, code)
 }
 
 func TestRunAntigravityNonZeroExitWithSuccessEnvelopeStillFails(t *testing.T) {

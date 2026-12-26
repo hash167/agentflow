@@ -233,6 +233,30 @@ func TestRunReviewAgentExit1IsRetryable(t *testing.T) {
 	require.False(t, nonRetryable(err))
 }
 
+func TestRunReviewAgentUsageLimitIsNonRetryable(t *testing.T) {
+	err := runReviewer(t, `cat >/dev/null; echo 'usage limit reached for opus' >&2; exit 1`)
+	require.Error(t, err)
+	require.True(t, nonRetryable(err), "%v", err)
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, ReviewerUsageLimitError, appErr.Type())
+}
+
+func TestRunReviewAgentExit4UsageLimitIsNonRetryable(t *testing.T) {
+	err := runReviewer(t, `cat >/dev/null; echo 'quota exceeded' >&2; exit 4`)
+	require.Error(t, err)
+	require.True(t, nonRetryable(err), "%v", err)
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, ReviewerUsageLimitError, appErr.Type())
+}
+
+func TestRunReviewAgentTransientFailureStaysRetryable(t *testing.T) {
+	err := runReviewer(t, `cat >/dev/null; echo 'connection reset by peer' >&2; exit 1`)
+	require.Error(t, err)
+	require.False(t, nonRetryable(err), "%v", err)
+}
+
 func TestFormatCommentHasMarkerAndSHA(t *testing.T) {
 	body := formatComment(ReviewResult{HeadSHA: "0123456789abcdef", Summary: "s"})
 	require.Contains(t, body, ReviewMarker)
@@ -315,6 +339,7 @@ func TestRunReviewAgentErrorClassAndPrivacy(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "ghp_SYNTHETICTESTTOKEN_DO_NOT_USE_ABCD")
 	err := runReviewer(t, `cat >/dev/null; echo 'usage limit reached for opus ghp_SYNTHETICTESTTOKEN_DO_NOT_USE_ABCD' >&2; exit 1`)
 	require.Error(t, err)
+	require.True(t, nonRetryable(err), "%v", err)
 	dump := telemetry.DumpAttrs(sr)
 	require.NotContains(t, dump, "ghp_SYNTHETICTESTTOKEN_DO_NOT_USE_ABCD")
 	require.NotContains(t, dump, "+x")

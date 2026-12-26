@@ -18,7 +18,10 @@ import (
 	"agent-gateway/internal/config"
 )
 
-const toolCacheTTL = 15 * time.Second
+const (
+	toolCacheTTL      = 15 * time.Second
+	toolErrorCacheTTL = 3 * time.Second
+)
 
 // Tool is one upstream tool as seen by the gateway (pre-namespacing).
 type Tool struct {
@@ -35,18 +38,23 @@ type Status struct {
 }
 
 type state struct {
-	config  config.Upstream
-	session *mcp.ClientSession
-	err     string
+	config         config.Upstream
+	session        *mcp.ClientSession
+	err            string
+	tools          []Tool
+	toolsFetched   time.Time
+	toolsFailed    bool
+	fetchSeq       uint64
+	successGen     uint64
+	lastSuccessSeq uint64
+	lastFailSeq    uint64
+	listTools      func(ctx context.Context) ([]Tool, error)
 }
 
 type Manager struct {
 	mu        sync.Mutex
 	upstreams map[string]*state
 	order     []string
-
-	toolsCache   []Tool
-	toolsFetched time.Time
 }
 
 func NewManager(upstreams []config.Upstream) *Manager {
@@ -64,10 +72,11 @@ type headerTransport struct {
 }
 
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
 	for name, value := range t.headers {
-		req.Header.Set(name, value)
+		clone.Header.Set(name, value)
 	}
-	return t.base.RoundTrip(req)
+	return t.base.RoundTrip(clone)
 }
 
 func connect(ctx context.Context, cfg config.Upstream) (*mcp.ClientSession, error) {
@@ -137,51 +146,125 @@ func (m *Manager) Status() []Status {
 }
 
 // Tools returns the aggregated tool list across all connected upstreams,
-// cached briefly so bursts of requests do not hammer the upstreams.
+// cached per upstream so one failing upstream neither invalidates healthy
+// upstreams' caches nor stalls every request for the full list timeout.
 func (m *Manager) Tools(ctx context.Context) []Tool {
-	m.mu.Lock()
-	if time.Since(m.toolsFetched) < toolCacheTTL && m.toolsCache != nil {
-		cached := m.toolsCache
-		m.mu.Unlock()
-		return cached
+	type fetchTarget struct {
+		name            string
+		state           *state
+		seq             uint64
+		startSuccessGen uint64
+		fetch           func(ctx context.Context) ([]Tool, error)
 	}
-	sessions := map[string]*mcp.ClientSession{}
+
+	now := time.Now()
+	tools := []Tool{}
+	var toFetch []fetchTarget
+
+	m.mu.Lock()
 	for _, name := range m.order {
-		if s := m.upstreams[name]; s.session != nil {
-			sessions[name] = s.session
+		s := m.upstreams[name]
+		if s.session == nil && s.listTools == nil {
+			continue
 		}
+		if !s.toolsFailed && s.tools != nil && now.Sub(s.toolsFetched) < toolCacheTTL {
+			tools = append(tools, s.tools...)
+			continue
+		}
+		if s.toolsFailed && now.Sub(s.toolsFetched) < toolErrorCacheTTL {
+			if s.tools != nil {
+				tools = append(tools, s.tools...)
+			}
+			continue
+		}
+		fetchFn := s.listTools
+		if fetchFn == nil {
+			session := s.session
+			upstreamName := name
+			fetchFn = func(listCtx context.Context) ([]Tool, error) {
+				result, err := session.ListTools(listCtx, nil)
+				if err != nil {
+					return nil, err
+				}
+				listed := make([]Tool, 0, len(result.Tools))
+				for _, tool := range result.Tools {
+					listed = append(listed, Tool{
+						Upstream:    upstreamName,
+						Name:        tool.Name,
+						Description: tool.Description,
+						InputSchema: tool.InputSchema,
+					})
+				}
+				return listed, nil
+			}
+		}
+		s.fetchSeq++
+		toFetch = append(toFetch, fetchTarget{
+			name:            name,
+			state:           s,
+			seq:             s.fetchSeq,
+			startSuccessGen: s.successGen,
+			fetch:           fetchFn,
+		})
 	}
 	m.mu.Unlock()
 
-	var (
-		wg      sync.WaitGroup
-		toolsMu sync.Mutex
-		tools   []Tool
-	)
-	for name, session := range sessions {
-		wg.Add(1)
-		go func(name string, session *mcp.ClientSession) {
-			defer wg.Done()
-			listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			result, err := session.ListTools(listCtx, nil)
-			if err != nil {
-				log.Printf("[upstream] listTools failed for %s: %v", name, err)
-				return
-			}
-			toolsMu.Lock()
-			defer toolsMu.Unlock()
-			for _, tool := range result.Tools {
-				tools = append(tools, Tool{
-					Upstream:    name,
-					Name:        tool.Name,
-					Description: tool.Description,
-					InputSchema: tool.InputSchema,
-				})
-			}
-		}(name, session)
+	if len(toFetch) > 0 {
+		var (
+			wg      sync.WaitGroup
+			toolsMu sync.Mutex
+		)
+		for _, target := range toFetch {
+			wg.Add(1)
+			go func(target fetchTarget) {
+				defer wg.Done()
+				listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				listed, err := target.fetch(listCtx)
+				fetchedAt := time.Now()
+				if err != nil {
+					log.Printf("[upstream] listTools failed for %s: %v", target.name, err)
+					var fallback []Tool
+					m.mu.Lock()
+					// Ignore caller cancellation, any failure after a concurrent
+					// success, or an older failure superseded by a newer one.
+					if ctx.Err() == nil && target.state.successGen == target.startSuccessGen && target.seq > target.state.lastFailSeq {
+						target.state.lastFailSeq = target.seq
+						target.state.toolsFetched = fetchedAt
+						target.state.toolsFailed = true
+					}
+					fallback = target.state.tools
+					m.mu.Unlock()
+					if fallback != nil {
+						toolsMu.Lock()
+						tools = append(tools, fallback...)
+						toolsMu.Unlock()
+					}
+					return
+				}
+				if listed == nil {
+					listed = []Tool{}
+				}
+				m.mu.Lock()
+				resultTools := listed
+				// Apply any successful fetch unless a newer fetch already stored a success.
+				if target.seq > target.state.lastSuccessSeq {
+					target.state.lastSuccessSeq = target.seq
+					target.state.successGen++
+					target.state.tools = listed
+					target.state.toolsFetched = fetchedAt
+					target.state.toolsFailed = false
+				} else if target.state.tools != nil {
+					resultTools = target.state.tools
+				}
+				m.mu.Unlock()
+				toolsMu.Lock()
+				tools = append(tools, resultTools...)
+				toolsMu.Unlock()
+			}(target)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	sort.Slice(tools, func(i, j int) bool {
 		if tools[i].Upstream != tools[j].Upstream {
@@ -189,11 +272,6 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 		}
 		return tools[i].Name < tools[j].Name
 	})
-
-	m.mu.Lock()
-	m.toolsCache = tools
-	m.toolsFetched = time.Now()
-	m.mu.Unlock()
 	return tools
 }
 
