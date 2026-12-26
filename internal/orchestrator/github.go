@@ -25,6 +25,11 @@ const ReviewMarker = "<!-- agentflow-review -->"
 // follow-up runs never infer completion from free text or missing markers.
 const SkippedMarker = "<!-- agentflow-skipped -->"
 
+// skippedTrailerRe matches SkippedMarker only as the dedicated trailer line
+// written by formatComment right before the AgentFlow footer, so completed
+// reviews quoting SkippedMarker in their summary or findings are not matched.
+var skippedTrailerRe = regexp.MustCompile(`(?m)^<!-- agentflow-skipped -->\r?\n\r?\n<sub>Updated in place by AgentFlow on each new push\.</sub>\s*$`)
+
 var headMarkerRe = regexp.MustCompile(`<!-- agentflow-head: ([0-9a-fA-F]{7,40}) -->`)
 
 var findingsMarkerRe = regexp.MustCompile(`(?s)<!-- agentflow-findings: (.*?) -->`)

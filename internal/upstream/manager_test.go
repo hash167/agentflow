@@ -94,3 +94,103 @@ func TestToolsCachesEmptyToolList(t *testing.T) {
 	require.Empty(t, m.Tools(context.Background()))
 	require.Equal(t, int32(1), calls.Load(), "empty tool list from healthy upstream must be cached")
 }
+
+func TestToolsCallerCancellationDoesNotPoisonCache(t *testing.T) {
+	m := NewManager([]config.Upstream{{Name: "svc"}})
+	var calls atomic.Int32
+	m.upstreams["svc"].listTools = func(ctx context.Context) ([]Tool, error) {
+		calls.Add(1)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return []Tool{{Upstream: "svc", Name: "ok"}}, nil
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Empty(t, m.Tools(canceled))
+	require.Equal(t, int32(1), calls.Load())
+
+	// Subsequent live caller must not be blocked by error backoff from the canceled caller.
+	tools := m.Tools(context.Background())
+	require.Len(t, tools, 1)
+	require.Equal(t, "ok", tools[0].Name)
+	require.Equal(t, int32(2), calls.Load())
+}
+
+func TestToolsStaleConcurrentFailureDoesNotOverwriteSuccess(t *testing.T) {
+	m := NewManager([]config.Upstream{{Name: "svc"}})
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var calls atomic.Int32
+
+	m.upstreams["svc"].listTools = func(context.Context) ([]Tool, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(slowStarted)
+			<-releaseSlow
+			return nil, errors.New("stale slow failure")
+		}
+		return []Tool{{Upstream: "svc", Name: "fresh"}}, nil
+	}
+
+	slowDone := make(chan []Tool, 1)
+	go func() {
+		slowDone <- m.Tools(context.Background())
+	}()
+	<-slowStarted
+
+	// Concurrent fast call succeeds while the slow call is still in flight.
+	fastTools := m.Tools(context.Background())
+	require.Len(t, fastTools, 1)
+	require.Equal(t, "fresh", fastTools[0].Name)
+
+	// Slow call now fails after fast call already updated the cache.
+	close(releaseSlow)
+	slowTools := <-slowDone
+	require.Len(t, slowTools, 1)
+	require.Equal(t, "fresh", slowTools[0].Name)
+
+	// Cache must remain healthy (not poisoned by the stale failure).
+	m.mu.Lock()
+	failed := m.upstreams["svc"].toolsFailed
+	m.mu.Unlock()
+	require.False(t, failed, "stale failure must not mark upstream as failed")
+
+	nextTools := m.Tools(context.Background())
+	require.Len(t, nextTools, 1)
+	require.Equal(t, "fresh", nextTools[0].Name)
+	require.Equal(t, int32(2), calls.Load(), "healthy cached result must still be served")
+}
+
+func TestToolsServesLastKnownGoodDuringTransientFailureBackoff(t *testing.T) {
+	m := NewManager([]config.Upstream{{Name: "svc"}})
+	var fail atomic.Bool
+	var calls atomic.Int32
+	m.upstreams["svc"].listTools = func(context.Context) ([]Tool, error) {
+		calls.Add(1)
+		if fail.Load() {
+			return nil, errors.New("temporary blip")
+		}
+		return []Tool{{Upstream: "svc", Name: "steady"}}, nil
+	}
+
+	tools := m.Tools(context.Background())
+	require.Len(t, tools, 1)
+	require.Equal(t, "steady", tools[0].Name)
+
+	// Expire healthy TTL and inject a transient error.
+	fail.Store(true)
+	m.mu.Lock()
+	m.upstreams["svc"].toolsFetched = time.Now().Add(-toolCacheTTL - time.Second)
+	m.mu.Unlock()
+
+	// Both the failing call and calls during backoff keep serving last-known-good tools.
+	tools = m.Tools(context.Background())
+	require.Len(t, tools, 1)
+	require.Equal(t, "steady", tools[0].Name)
+	tools = m.Tools(context.Background())
+	require.Len(t, tools, 1)
+	require.Equal(t, "steady", tools[0].Name)
+	require.Equal(t, int32(2), calls.Load(), "should stay in backoff without re-hitting upstream")
+}

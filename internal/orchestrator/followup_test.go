@@ -261,15 +261,15 @@ func TestPrepareFollowUpDoesNotTreatQuotedSkipTextAsSkipped(t *testing.T) {
 	require.Equal(t, "delta-diff", got.DeltaDiff)
 }
 
-func TestPrepareFollowUpSkippedMarkerTakesPrecedence(t *testing.T) {
+func TestPrepareFollowUpSkippedTrailerAndQuotedMarker(t *testing.T) {
 	skippedComment := formatComment(ReviewResult{
 		HeadSHA: "aaaaaaa1111111", Summary: "Review skipped: diff too large", Skipped: "diff too large", LabelKey: "default",
 	})
 	require.Contains(t, skippedComment, SkippedMarker)
 
-	// Even if a skipped comment also contained a findings marker, SkippedMarker wins.
+	// A real skipped comment with the dedicated trailer falls back to full review.
 	f := newFakeCompareGitHub(t)
-	f.comments = []issueComment{botComment(1, skippedComment+"\n<!-- agentflow-findings: [] -->")}
+	f.comments = []issueComment{botComment(1, skippedComment)}
 	a := followUpActivities(t, f)
 	got := runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
 	require.Empty(t, got.ReviewKind)
@@ -281,4 +281,20 @@ func TestPrepareFollowUpSkippedMarkerTakesPrecedence(t *testing.T) {
 	got = runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
 	require.Empty(t, got.ReviewKind)
 	require.Equal(t, 0, f.compareCalls)
+
+	// A completed review whose summary or findings quote SkippedMarker still delta-reviews.
+	completedQuotingMarker := formatComment(ReviewResult{
+		HeadSHA: "aaaaaaa1111111",
+		Summary: "Checked skip marker handling:\n" + SkippedMarker + "\nLooks good.",
+		Findings: []ReviewFinding{
+			{File: "internal/orchestrator/followup.go", Line: 66, Severity: "info", Message: "quotes " + SkippedMarker},
+		},
+		LabelKey: "default",
+	})
+	f.comments = []issueComment{botComment(1, completedQuotingMarker)}
+	f.compareJSON["aaaaaaa1111111...bbbbbbb2222222"] = CompareStatus{Status: "ahead", AheadBy: 1}
+	f.compareDiff["aaaaaaa1111111...bbbbbbb2222222"] = "delta-diff"
+	got = runPrepareFollowUp(t, a, ReviewRequest{Repo: "o/r", PRNumber: 8, HeadSHA: "bbbbbbb2222222", Diff: "full-pr-diff", LabelKey: "default"})
+	require.Equal(t, ReviewKindDelta, got.ReviewKind)
+	require.Equal(t, "delta-diff", got.DeltaDiff)
 }

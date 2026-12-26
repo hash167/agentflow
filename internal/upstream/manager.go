@@ -44,6 +44,7 @@ type state struct {
 	tools        []Tool
 	toolsFetched time.Time
 	toolsFailed  bool
+	toolsGen     uint64
 	listTools    func(ctx context.Context) ([]Tool, error)
 }
 
@@ -148,6 +149,7 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 	type fetchTarget struct {
 		name  string
 		state *state
+		gen   uint64
 		fetch func(ctx context.Context) ([]Tool, error)
 	}
 
@@ -166,6 +168,9 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 			continue
 		}
 		if s.toolsFailed && now.Sub(s.toolsFetched) < toolErrorCacheTTL {
+			if s.tools != nil {
+				tools = append(tools, s.tools...)
+			}
 			continue
 		}
 		fetchFn := s.listTools
@@ -189,7 +194,7 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 				return listed, nil
 			}
 		}
-		toFetch = append(toFetch, fetchTarget{name: name, state: s, fetch: fetchFn})
+		toFetch = append(toFetch, fetchTarget{name: name, state: s, gen: s.toolsGen, fetch: fetchFn})
 	}
 	m.mu.Unlock()
 
@@ -208,22 +213,40 @@ func (m *Manager) Tools(ctx context.Context) []Tool {
 				fetchedAt := time.Now()
 				if err != nil {
 					log.Printf("[upstream] listTools failed for %s: %v", target.name, err)
+					var fallback []Tool
 					m.mu.Lock()
-					target.state.toolsFetched = fetchedAt
-					target.state.toolsFailed = true
+					// Do not poison the cache on caller cancellation or when a
+					// newer fetch already updated this upstream's state.
+					if ctx.Err() == nil && target.state.toolsGen == target.gen {
+						target.state.toolsGen++
+						target.state.toolsFetched = fetchedAt
+						target.state.toolsFailed = true
+					}
+					fallback = target.state.tools
 					m.mu.Unlock()
+					if fallback != nil {
+						toolsMu.Lock()
+						tools = append(tools, fallback...)
+						toolsMu.Unlock()
+					}
 					return
 				}
 				if listed == nil {
 					listed = []Tool{}
 				}
 				m.mu.Lock()
-				target.state.tools = listed
-				target.state.toolsFetched = fetchedAt
-				target.state.toolsFailed = false
+				resultTools := listed
+				if target.state.toolsGen == target.gen {
+					target.state.toolsGen++
+					target.state.tools = listed
+					target.state.toolsFetched = fetchedAt
+					target.state.toolsFailed = false
+				} else if target.state.tools != nil {
+					resultTools = target.state.tools
+				}
 				m.mu.Unlock()
 				toolsMu.Lock()
-				tools = append(tools, listed...)
+				tools = append(tools, resultTools...)
 				toolsMu.Unlock()
 			}(target)
 		}
