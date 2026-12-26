@@ -415,3 +415,66 @@ func TestPRPollerDefersBatchWhenProbeStillRunningAtWaitCap(t *testing.T) {
 	require.Equal(t, 1, summary.Deferred)
 	env.AssertExpectations(t)
 }
+
+func TestUsageLimitCooldownScopesByBackend(t *testing.T) {
+	now := time.Now()
+	details, err := converter.GetDefaultDataConverter().ToPayloads("gemini-3.1-pro-high", "antigravity")
+	require.NoError(t, err)
+	ft := &fakeTemporal{
+		failed: []*workflow.WorkflowExecutionInfo{{
+			Execution: &common.WorkflowExecution{WorkflowId: "review:o/a#1:antigravity", RunId: "r1"},
+			Status:    enums.WORKFLOW_EXECUTION_STATUS_FAILED,
+			CloseTime: timestamppb.New(now.Add(-5 * time.Minute)),
+		}},
+		hist: map[string][]*history.HistoryEvent{
+			"review:o/a#1:antigravity": {{
+				EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+				EventTime: timestamppb.New(now.Add(-5 * time.Minute)),
+				Attributes: &history.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+					WorkflowExecutionFailedEventAttributes: &history.WorkflowExecutionFailedEventAttributes{
+						Failure: &failure.Failure{
+							Message: "activity error",
+							FailureInfo: &failure.Failure_ActivityFailureInfo{
+								ActivityFailureInfo: &failure.ActivityFailureInfo{
+									ActivityType: &common.ActivityType{Name: "RunReviewAgent"},
+								},
+							},
+							Cause: &failure.Failure{
+								Message: "reviewer usage limit",
+								FailureInfo: &failure.Failure_ApplicationFailureInfo{
+									ApplicationFailureInfo: &failure.ApplicationFailureInfo{
+										Type:         ReviewerUsageLimitError,
+										NonRetryable: true,
+										Details:      details,
+									},
+								},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+	a := &Activities{
+		Temporal: ft,
+		Poller:   PollerConfig{UsageLimitCooldown: "1h"},
+		Review: ReviewConfig{
+			Labels: []LabelRule{
+				{Label: "agentic-review-default", Key: "default", Model: "gemini-3.1-pro-high", ReviewerBackend: "cursor"},
+				{Label: "agentic-review-antigravity", Key: "antigravity", Model: "gemini-3.1-pro-high", ReviewerBackend: "antigravity"},
+			},
+		},
+	}
+	cooldowns, err := a.UsageLimitCooldowns(context.Background(), nil)
+	require.NoError(t, err)
+	require.Contains(t, cooldowns, cooldownKey("antigravity", "gemini-3.1-pro-high"))
+	require.NotContains(t, cooldowns, cooldownKey("cursor", "gemini-3.1-pro-high"))
+
+	cursorTarget := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb"}, LabelKey: "default", Model: "gemini-3.1-pro-high", Backend: "cursor"}
+	agyTarget := ReviewTarget{PRInfo: PRInfo{Repo: "o/a", PRNumber: 2, HeadSHA: "bbb"}, LabelKey: "antigravity", Model: "gemini-3.1-pro-high", Backend: "antigravity"}
+	launch, skipped := SplitTargetsByCooldown([]ReviewTarget{cursorTarget, agyTarget}, cooldowns)
+	require.Equal(t, []ReviewTarget{cursorTarget}, launch)
+	require.Len(t, skipped, 1)
+	require.Equal(t, "antigravity", skipped[0].Backend)
+	require.Equal(t, "gemini-3.1-pro-high", skipped[0].Model)
+}

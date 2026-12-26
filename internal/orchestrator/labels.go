@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"agent-gateway/internal/telemetry"
 )
 
 // LabelRule opts a PR into review: PRs carrying Label are reviewed with
@@ -21,6 +23,14 @@ type LabelRule struct {
 	// ApproveOnClean overrides review.approveOnClean for this label when set.
 	// Nil means inherit the global setting.
 	ApproveOnClean *bool `json:"approveOnClean,omitempty"`
+	// ReviewerCommand, when set, overrides review.reviewerCommand for this
+	// label so one deployment can route different labels to different
+	// reviewer binaries (for example Cursor vs Antigravity).
+	ReviewerCommand []string `json:"reviewerCommand,omitempty"`
+	// ReviewerBackend, when set, overrides review.reviewerBackend for this
+	// label ("cursor" or "antigravity"). Empty inherits review.reviewerBackend
+	// (which defaults to "cursor").
+	ReviewerBackend string `json:"reviewerBackend,omitempty"`
 }
 
 const (
@@ -43,6 +53,16 @@ func DefaultLabelRules() []LabelRule {
 }
 
 var labelKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
+
+func normalizeReviewerBackend(raw string) (string, error) {
+	b := strings.ToLower(strings.TrimSpace(raw))
+	switch b {
+	case "", telemetry.ProviderCursor, telemetry.ProviderAntigravity:
+		return b, nil
+	default:
+		return "", fmt.Errorf("reviewerBackend must be %q or %q, got %q", telemetry.ProviderCursor, telemetry.ProviderAntigravity, raw)
+	}
+}
 
 // resolveLabelRules validates rules and fills in models (env overrides,
 // then the default model) so every rule has a concrete model id.
@@ -69,6 +89,16 @@ func resolveLabelRules(rules []LabelRule, defaultModel string) ([]LabelRule, err
 		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			r.Model = v
 		}
+		if cmd := trimCommand(r.ReviewerCommand); len(r.ReviewerCommand) > 0 && len(cmd) == 0 {
+			return nil, fmt.Errorf("review.labels: reviewerCommand for key %q must name a binary", r.Key)
+		} else {
+			r.ReviewerCommand = cmd
+		}
+		backend, err := normalizeReviewerBackend(r.ReviewerBackend)
+		if err != nil {
+			return nil, fmt.Errorf("review.labels: key %q: %w", r.Key, err)
+		}
+		r.ReviewerBackend = backend
 		if r.Model == "" {
 			r.Model = defaultModel
 		}
@@ -138,6 +168,48 @@ func (c ReviewConfig) EffectiveApproveOnClean(labelKey string) bool {
 		}
 	}
 	return c.ApproveOnClean
+}
+
+func trimCommand(cmd []string) []string {
+	if len(cmd) == 0 {
+		return nil
+	}
+	bin := strings.TrimSpace(cmd[0])
+	if bin == "" {
+		return nil
+	}
+	out := make([]string, len(cmd))
+	out[0] = bin
+	copy(out[1:], cmd[1:])
+	return out
+}
+
+// ReviewerCommandFor returns the reviewer argv for a label key. A non-empty
+// LabelRule.ReviewerCommand wins; otherwise review.reviewerCommand is used.
+func (c ReviewConfig) ReviewerCommandFor(labelKey string) []string {
+	for _, r := range c.Labels {
+		if r.Key == labelKey && len(r.ReviewerCommand) > 0 {
+			return r.ReviewerCommand
+		}
+	}
+	return c.ReviewerCommand
+}
+
+// ReviewerBackendFor returns the configured backend profile ("cursor" or
+// "antigravity") for a label key from explicit config.
+func (c ReviewConfig) ReviewerBackendFor(labelKey string) string {
+	for _, r := range c.Labels {
+		if r.Key == labelKey {
+			if b := strings.ToLower(strings.TrimSpace(r.ReviewerBackend)); b != "" {
+				return b
+			}
+			break
+		}
+	}
+	if b := strings.ToLower(strings.TrimSpace(c.ReviewerBackend)); b != "" {
+		return b
+	}
+	return telemetry.ProviderCursor
 }
 
 var modelMarkerRe = regexp.MustCompile(`<!-- agentflow-model: ([^ ]+) -->`)

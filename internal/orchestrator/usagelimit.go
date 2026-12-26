@@ -93,7 +93,12 @@ func cooldownKey(backend, model string) string {
 	return strings.ToLower(backend) + "/" + strings.ToLower(strings.TrimSpace(model))
 }
 
-func targetBackend(ReviewTarget) string { return reviewerBackendCursor }
+func targetBackend(t ReviewTarget) string {
+	if b := strings.ToLower(strings.TrimSpace(t.Backend)); b != "" {
+		return b
+	}
+	return reviewerBackendCursor
+}
 
 // splitProbeBatch splits targets into one probe target per (backend, model)
 // group and the remaining targets in each group, preserving deterministic order.
@@ -283,7 +288,8 @@ func (a *Activities) forEachFailedReview(ctx context.Context, since time.Time, f
 }
 
 func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID string) (model, backend string, failedAt time.Time, hit bool, err error) {
-	backend = reviewerBackendCursor
+	labelKey := labelKeyFromWorkflowID(workflowID)
+	backend = a.Review.ReviewerBackendFor(labelKey)
 	model = modelFromWorkflowID(workflowID, a.Review.Labels)
 	// Fetch only the close event so PR diffs stored in earlier history events
 	// are never downloaded into the orchestrator pod.
@@ -298,10 +304,13 @@ func (a *Activities) usageLimitFailure(ctx context.Context, workflowID, runID st
 			if event.GetEventTime() != nil {
 				failedAt = event.GetEventTime().AsTime()
 			}
-			var detailModel string
-			hit, detailModel = failureUsageLimit(failed.GetFailure())
+			var detailModel, detailBackend string
+			hit, detailModel, detailBackend = failureUsageLimit(failed.GetFailure())
 			if detailModel != "" {
 				model = detailModel
+			}
+			if detailBackend != "" {
+				backend = detailBackend
 			}
 		}
 	}
@@ -384,7 +393,7 @@ func (a *Activities) CheckProbeTargets(ctx context.Context, targets []ReviewTarg
 	return out, nil
 }
 
-func failureUsageLimit(f *failure.Failure) (hit bool, model string) {
+func failureUsageLimit(f *failure.Failure) (hit bool, model, backend string) {
 	fromReviewActivity := false
 	textHit := false
 	for f != nil {
@@ -392,13 +401,21 @@ func failureUsageLimit(f *failure.Failure) (hit bool, model string) {
 			fromReviewActivity = true
 		}
 		if app := f.GetApplicationFailureInfo(); app != nil && app.GetType() == ReviewerUsageLimitError {
-			if details := app.GetDetails(); details != nil && len(details.GetPayloads()) > 0 {
-				var m string
-				if err := converter.GetDefaultDataConverter().FromPayloads(details, &m); err == nil && strings.TrimSpace(m) != "" {
-					model = strings.TrimSpace(m)
+			if details := app.GetDetails(); details != nil {
+				n := len(details.GetPayloads())
+				var m, b string
+				if n >= 2 {
+					if err := converter.GetDefaultDataConverter().FromPayloads(details, &m, &b); err == nil {
+						model = strings.TrimSpace(m)
+						backend = strings.ToLower(strings.TrimSpace(b))
+					}
+				} else if n == 1 {
+					if err := converter.GetDefaultDataConverter().FromPayloads(details, &m); err == nil {
+						model = strings.TrimSpace(m)
+					}
 				}
 			}
-			return true, model
+			return true, model, backend
 		}
 		if blob := f.GetMessage(); blob != "" && telemetry.Classify(errors.New(blob), "") == telemetry.ClassUsageLimit {
 			textHit = true
@@ -407,16 +424,23 @@ func failureUsageLimit(f *failure.Failure) (hit bool, model string) {
 	}
 	// Only accept text-based classification for failures from RunReviewAgent so
 	// GitHub API rate-limit errors in FetchDiff/PostReview never trip LLM cooldowns.
-	return fromReviewActivity && textHit, ""
+	return fromReviewActivity && textHit, "", ""
 }
 
-func modelFromWorkflowID(workflowID string, rules []LabelRule) string {
+func labelKeyFromWorkflowID(workflowID string) string {
 	// review:<repo>#<n>:<key>
 	i := strings.LastIndex(workflowID, ":")
 	if i < 0 || i+1 >= len(workflowID) {
 		return ""
 	}
-	key := workflowID[i+1:]
+	return workflowID[i+1:]
+}
+
+func modelFromWorkflowID(workflowID string, rules []LabelRule) string {
+	key := labelKeyFromWorkflowID(workflowID)
+	if key == "" {
+		return ""
+	}
 	for _, r := range rules {
 		if r.Key == key {
 			return r.Model

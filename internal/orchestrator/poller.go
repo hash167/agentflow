@@ -64,6 +64,7 @@ type ReviewTarget struct {
 	LabelKey string `json:"labelKey"`
 	Label    string `json:"label"`
 	Model    string `json:"model"`
+	Backend  string `json:"backend,omitempty"`
 }
 
 func (t ReviewTarget) Key() string { return ReviewWorkflowID(t.Repo, t.PRNumber, t.LabelKey) }
@@ -110,7 +111,7 @@ func TargetsForPRs(prs []PRInfo, rules []LabelRule) []ReviewTarget {
 	out := []ReviewTarget{}
 	for _, pr := range prs {
 		for _, r := range MatchLabels(rules, pr.Labels) {
-			out = append(out, ReviewTarget{PRInfo: pr, LabelKey: r.Key, Label: r.Label, Model: r.Model})
+			out = append(out, ReviewTarget{PRInfo: pr, LabelKey: r.Key, Label: r.Label, Model: r.Model, Backend: r.ReviewerBackend})
 		}
 	}
 	return out
@@ -418,6 +419,9 @@ func (a *Activities) ListOpenPRs(ctx context.Context) (result ListOpenPRsResult,
 		scan.End()
 	}
 	result.Targets = TargetsForPRs(result.PRs, a.Review.Labels)
+	for i := range result.Targets {
+		result.Targets[i].Backend = a.Review.ReviewerBackendFor(result.Targets[i].LabelKey)
+	}
 	return result, nil
 }
 

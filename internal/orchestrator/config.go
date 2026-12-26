@@ -35,6 +35,10 @@ type ReviewConfig struct {
 	// "findings"}) on stdout. Swap the bundled mock for the headless Cursor
 	// CLI (or any agent) in production.
 	ReviewerCommand []string `json:"reviewerCommand"`
+	// ReviewerBackend selects the backend environment/telemetry/cooldown profile
+	// ("cursor" or "antigravity"). Empty defaults to "cursor". Individual label
+	// rules may override this.
+	ReviewerBackend string `json:"reviewerBackend,omitempty"`
 	// MaxDiffBytes caps the unified diff in bytes. An explicit JSON value
 	// replaces DefaultMaxDiffBytes. No environment variable overrides it.
 	MaxDiffBytes int        `json:"maxDiffBytes"`
@@ -50,6 +54,7 @@ type ReviewConfig struct {
 	// Labels gate reviews: only PRs with one of these labels are reviewed,
 	// once per (head SHA, model) per label. Default: agentic-review-default
 	// (default model) and agentic-review-claude (DefaultClaudeModel).
+	// A label may set reviewerCommand and reviewerBackend to override the defaults.
 	Labels []LabelRule `json:"labels,omitempty"`
 	// DefaultModel is the model for rules without one; empty falls back to
 	// $CURSOR_REVIEW_MODEL, then grok-4.7.
@@ -142,6 +147,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if len(cfg.Review.ReviewerCommand) == 0 {
 		return nil, fmt.Errorf("review.reviewerCommand must be set")
+	}
+	if cfg.Review.ReviewerBackend, err = normalizeReviewerBackend(cfg.Review.ReviewerBackend); err != nil {
+		return nil, fmt.Errorf("review.reviewerBackend: %w", err)
 	}
 	if cfg.Review.MaxDiffBytes <= 0 {
 		return nil, fmt.Errorf("review.maxDiffBytes must be > 0, got %d", cfg.Review.MaxDiffBytes)
